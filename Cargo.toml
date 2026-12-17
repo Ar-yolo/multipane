@@ -1,0 +1,39 @@
+[package]
+name = "multipane"
+version = "1.0.0"
+edition = "2024"
+description = "轻量的多屏管理与壁纸同步工具：双屏同图轮播 + 任意窗口一键分屏摆放"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Ar-yolo/multipane"
+readme = "README.md"
+keywords = ["multi-monitor", "wallpaper", "windows", "slint", "desktop"]
+categories = ["gui", "utilities"]
+
+[dependencies]
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png"] }
+rfd = "0.18.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+slint = "1.19.1"
+windows = { version = "0.101.0", features = ["Win32_UI_Shell", "Win32_Foundation", "Win32_System_Com", "Win32_System_Registry", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_HiDpi", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_Security", "Win32_System_WinRT", "Win32_Storage_Xps", "Storage", "Storage_Streams", "System_UserProfile", "Foundation"] }
+winreg = "0.56.0"
+# IAsyncOperation/IAsyncAction 的阻塞等待（.join()）由这个 crate 的 Async trait 提供，
+# windows 自身不 re-export，必须显式依赖
+windows-future = "0.101.0"
+
+[build-dependencies]
+slint-build = "1.19.1"
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+opt-level = 3
+lto = false
+codegen-units = 16
+strip = true
+panic = "abort"

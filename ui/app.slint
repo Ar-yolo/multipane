@@ -1,0 +1,767 @@
+// Multipane · 设置界面
+// 配色由 Palette.color-scheme 锁定为深色，不跟随系统主题，避免浅色控件落在深色背景上。
+
+import { Button, CheckBox, LineEdit, SpinBox, ListView, AboutSlint, Palette } from "std-widgets.slint";
+
+// 分屏选择层单独成文件，但必须被主文件引用才会进编译单元（build.rs 只编译 app.slint）。
+// 引用之外还要再 export 一次：Rust 侧代码只包含**主文件导出**的组件，
+// 子文件里的 export component 不会自动出现在生成代码里。
+import { PickerWindow } from "picker.slint";
+
+export { PickerWindow }
+
+export struct WallpaperItem {
+    path: string,
+    name: string,
+    thumb: image,
+    loaded: bool,
+    active: bool,
+}
+
+// 单个缩略图卡片
+component Cell inherits Rectangle {
+    in property <WallpaperItem> item;
+    in property <int> index;
+    callback request-thumb(index: int);
+    callback activate(index: int);
+
+    background: item.active ? #143c44 : #202226;
+    border-width: 1px;
+    border-color: item.active ? #2dd4bf : #34373d;
+    border-radius: 8px;
+    clip: true;
+
+    init => {
+        if (!item.loaded) {
+            request-thumb(index);
+        }
+    }
+
+    // ListView 会复用行内元素，换图后需要重新请求缩略图
+    changed item => {
+        if (!item.loaded) {
+            request-thumb(index);
+        }
+    }
+
+    VerticalLayout {
+        padding: 5px;
+        spacing: 4px;
+
+        Rectangle {
+            height: 100px;
+            background: #17191d;
+            border-radius: 5px;
+            clip: true;
+
+            Image {
+                source: item.thumb;
+                width: 100%;
+                height: 100%;
+                image-fit: cover;
+            }
+
+            Text {
+                visible: !item.loaded;
+                text: "读取中…";
+                color: #6b7280;
+                font-size: 11px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+
+        Text {
+            text: item.name;
+            color: item.active ? #5eead4 : #b6bdc8;
+            font-size: 11px;
+            horizontal-alignment: center;
+            overflow: elide;
+        }
+    }
+
+    TouchArea {
+        clicked => {
+            root.activate(root.index);
+        }
+    }
+}
+
+export component AppWindow inherits Window {
+    // 标题同时用于 FindWindow 前置窗口，改名时与 main.rs 的 APP_TITLE 保持一致
+    title: "Multipane";
+    // 这里不能写死 width/height：Slint 里窗口的 width 本身就是布局约束，
+    // 会和 min-width/max-width 冲突（编译期直接报错），而写死宽度会让
+    // min == max，window_is_resizable 判为不可调整，最大化按钮也跟着置灰。
+    // 初始 780x800 改由 Rust 侧 set_size 给出。
+    // 下界实测：640x600 时轮播参数行与底部按钮刚好排得下（DPI 120 下验证过），
+    // 再窄「立即切换」就会被裁，所以取这个值。
+    min-width: 640px;
+    min-height: 600px;
+    max-width: 10000px;
+    max-height: 12000px;
+    background: #1b1d21;
+    default-font-family: "Microsoft YaHei UI";
+    default-font-size: 13px;
+
+    init => {
+        Palette.color-scheme = ColorScheme.dark;
+    }
+
+    in-out property <string> folder;
+    in-out property <int> interval-minutes: 30;
+    in-out property <bool> recursive: false;
+    in-out property <bool> shuffle-order: false;
+    in-out property <bool> paused: false;
+    // 壁纸功能总开关：false = 只保留分屏管理。关闭时所有壁纸入口都停用，
+    // 也不会去恢复/改动当前桌面壁纸（避免顶掉动态壁纸软件）。
+    in-out property <bool> wallpaper-enabled: true;
+    in-out property <bool> autostart: false;
+    in-out property <bool> sync-lock-screen: true;
+    in-out property <string> hotkey-text: "Ctrl+Alt+Space";
+    // 非空 = 热键没占住（被别的程序占用 / 系统不允许），界面顶一条红横幅说明情况
+    // 并给出可用的替代组合。空字符串时横幅不占布局空间。
+    in-out property <string> hotkey-error: "";
+    in-out property <bool> show-about: false;
+
+    in property <string> status: "就绪";
+    in property <string> monitor-info: "";
+    in property <string> count-info: "";
+    in property <string> current-name: "尚未应用";
+    in property <image> current-thumb;
+    in-out property <[WallpaperItem]> items;
+    in property <int> row-count: 0;
+
+    // 自适应网格：按当前宽度决定列数（每格目标 200px），窗口拉宽后自动增列，
+    // 行数随之重算，避免固定 3 列在大窗口下被拉成宽条。
+    private property <int> cols: Math.max(1, Math.floor((root.width - 40px) / 200px));
+    private property <int> rows: Math.max(1, Math.ceil(root.items.length * 1.0 / root.cols * 1.0));
+
+    callback pick-folder();
+    callback save-config();
+    callback next-now();
+    callback toggle-pause();
+    callback wallpaper-toggled(bool);
+    callback open-folder();
+    callback autostart-toggled(bool);
+    callback apply-hotkey();
+    callback request-thumb(index: int);
+    callback activate(index: int);
+
+    Rectangle {
+        width: 100%;
+        height: 100%;
+        background: #1b1d21;
+
+        VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+
+            // 顶部标题
+            HorizontalLayout {
+                spacing: 10px;
+                Text {
+                    text: "Multipane";
+                    font-size: 19px;
+                    font-weight: 700;
+                    color: #eef1f4;
+                    vertical-alignment: center;
+                }
+                Text {
+                    text: "v1.0.0";
+                    font-size: 11px;
+                    color: #6b7280;
+                    vertical-alignment: center;
+                }
+                // 壁纸管理总开关：只保留分屏管理时取消勾选，立即生效并落盘。
+                // 放在标题行而不是新开一行：不增加窗口高度（该界面高度由内容 preferred 锁死）。
+                CheckBox {
+                    text: "启用壁纸";
+                    checked <=> root.wallpaper-enabled;
+                    toggled => {
+                        root.wallpaper-toggled(root.wallpaper-enabled);
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Text {
+                    text: root.monitor-info;
+                    font-size: 12px;
+                    color: #8b93a1;
+                    vertical-alignment: center;
+                }
+            }
+
+            Rectangle { height: 1px; background: #303339; }
+
+            // 当前壁纸（壁纸功能关闭时整体压暗，仅作状态展示）
+            Rectangle {
+                opacity: root.wallpaper-enabled ? 1.0 : 0.4;
+                background: #202226;
+                border-color: #34373d;
+                border-width: 1px;
+                border-radius: 8px;
+                height: 84px;
+
+                HorizontalLayout {
+                    padding: 8px;
+                    spacing: 12px;
+
+                    Rectangle {
+                        width: 116px;
+                        background: #17191d;
+                        border-radius: 5px;
+                        clip: true;
+                        Image {
+                            source: root.current-thumb;
+                            width: 100%;
+                            height: 100%;
+                            image-fit: cover;
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        alignment: center;
+                        Text {
+                            text: "当前壁纸";
+                            color: #8b93a1;
+                            font-size: 11px;
+                        }
+                        Text {
+                            text: root.current-name;
+                            color: #eef1f4;
+                            overflow: elide;
+                        }
+                        Text {
+                            text: root.count-info;
+                            color: #8b93a1;
+                            font-size: 11px;
+                        }
+                    }
+                }
+            }
+
+            // 文件夹
+            HorizontalLayout {
+                opacity: root.wallpaper-enabled ? 1.0 : 0.4;
+                spacing: 8px;
+                LineEdit {
+                    text <=> root.folder;
+                    placeholder-text: "选择一个包含图片的文件夹";
+                }
+                Button {
+                    text: "浏览…";
+                    width: 84px;
+                    clicked => {
+                        root.pick-folder();
+                    }
+                }
+            }
+
+            // 轮播参数
+            HorizontalLayout {
+                opacity: root.wallpaper-enabled ? 1.0 : 0.4;
+                spacing: 10px;
+
+                Text {
+                    text: "间隔";
+                    color: #b6bdc8;
+                    vertical-alignment: center;
+                }
+                SpinBox {
+                    value <=> root.interval-minutes;
+                    minimum: 1;
+                    maximum: 1440;
+                    width: 96px;
+                }
+                Text {
+                    text: "分钟";
+                    color: #8b93a1;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+                CheckBox {
+                    text: "随机顺序";
+                    checked <=> root.shuffle-order;
+                }
+                CheckBox {
+                    text: "含子文件夹";
+                    checked <=> root.recursive;
+                }
+                CheckBox {
+                    text: "同步锁屏";
+                    checked <=> root.sync-lock-screen;
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    text: root.paused ? "恢复轮播" : "暂停轮播";
+                    width: 92px;
+                    clicked => {
+                        root.toggle-pause();
+                    }
+                }
+                Button {
+                    text: "立即切换";
+                    width: 92px;
+                    clicked => {
+                        root.next-now();
+                    }
+                }
+            }
+
+            Rectangle { height: 1px; background: #303339; }
+
+            // 缩略图网格（列数随窗口宽度变化，高度吃掉剩余空间）
+            // min-height: 0 让它在窗口变矮时真的能被压缩 —— 否则 ListView 按内容撑住，
+            // 底部的状态栏 / 快捷键行 / 保存按钮会被挤出窗口外（v0.4.6 及以前就是这样，
+            // 用户看不到「保存设置」和「退出」，也看不到热键冲突横幅）。
+            ListView {
+                opacity: root.wallpaper-enabled ? 1.0 : 0.4;
+                vertical-stretch: 1;
+                min-height: 0px;
+                for row in root.rows : HorizontalLayout {
+                    height: 134px;
+                    spacing: 8px;
+
+                    for col in root.cols : Rectangle {
+                        horizontal-stretch: 1;
+                        background: transparent;
+
+                        if row * root.cols + col < root.items.length : Cell {
+                            index: row * root.cols + col;
+                            item: root.items[row * root.cols + col];
+                            request-thumb(idx) => {
+                                root.request-thumb(idx);
+                            }
+                            activate(idx) => {
+                                root.activate(idx);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 状态栏。热键冲突时这条直接变红并改显示冲突信息 ——
+            // 不另外加一行横幅：窗口高度被内容 preferred 锁死（实测改不动），
+            // 多一行就把底部按钮挤到窗口外面去，等于提示了看不见的地方。
+            Rectangle {
+                background: root.hotkey-error != "" ? #3a1f22 : #202226;
+                border-color: root.hotkey-error != "" ? #7f3b41 : #34373d;
+                border-width: 1px;
+                border-radius: 6px;
+                height: 40px;
+
+                Text {
+                    x: 12px;
+                    width: parent.width - 24px;
+                    text: root.hotkey-error != "" ? root.hotkey-error : root.status;
+                    color: root.hotkey-error != "" ? #fca5a5 : #5eead4;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+
+            // 分屏快捷键：改完点"应用"立即重新注册，不用重启
+            HorizontalLayout {
+                height: 30px;
+                spacing: 8px;
+                Text {
+                    text: "分屏快捷键";
+                    color: #8b93a1;
+                    font-size: 12px;
+                    width: 84px;
+                    vertical-alignment: center;
+                }
+                LineEdit {
+                    horizontal-stretch: 1;
+                    text <=> root.hotkey-text;
+                }
+                Button {
+                    text: "应用";
+                    width: 64px;
+                    clicked => {
+                        root.apply-hotkey();
+                    }
+                }
+                Text {
+                    text: "如 Ctrl+Alt+Space";
+                    color: #6b7280;
+                    font-size: 11px;
+                    width: 116px;
+                    vertical-alignment: center;
+                }
+            }
+
+            // 底部操作
+            HorizontalLayout {
+                spacing: 8px;
+                CheckBox {
+                    text: "开机自启";
+                    checked <=> root.autostart;
+                    toggled => {
+                        root.autostart-toggled(root.autostart);
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Button {
+                    text: "打开文件夹";
+                    width: 100px;
+                    clicked => {
+                        root.open-folder();
+                    }
+                }
+                Button {
+                    text: "关于";
+                    width: 64px;
+                    clicked => {
+                        root.show-about = true;
+                    }
+                }
+                Button {
+                    text: "保存设置";
+                    width: 96px;
+                    clicked => {
+                        root.save-config();
+                    }
+                }
+                // 这里刻意**没有**「退出」按钮：它原来紧挨「保存设置」，宽 72px，
+                // 误触一下就把托盘常驻一起关掉，代价和按钮的视觉分量完全不成正比。
+                // 退出统一走托盘菜单（那里点歪了也只是关掉菜单）。
+            }
+        }
+
+        // 关于面板：放在主窗口内做遮罩，避免第二个窗口被主窗口压住
+        if (root.show-about) : Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #000000a8;
+
+            card := Rectangle {
+                width: 300px;
+                height: 252px;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+                background: #232629;
+                border-color: #3a3e45;
+                border-width: 1px;
+                border-radius: 10px;
+
+                VerticalLayout {
+                    padding: 16px;
+                    spacing: 8px;
+                    alignment: center;
+
+                    Text {
+                        text: "Multipane v1.0.0";
+                        color: #eef1f4;
+                        font-size: 15px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: "多屏管理 · 壁纸同步与窗口分屏";
+                        color: #8b93a1;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                    }
+                    AboutSlint { }
+                    Button {
+                        text: "关闭";
+                        width: 88px;
+                        clicked => {
+                            root.show-about = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component AppTray inherits SystemTrayIcon {
+    // 白色图标在浅色任务栏上等于隐形，按系统主题在深浅两版之间切换。
+    // 由 Rust 侧读 HKCU\...\Themes\Personalize\SystemUsesLightTheme 后设置。
+    in-out property <bool> taskbar-light: false;
+    icon: taskbar-light ? @image-url("../assets/tray-light.svg") : @image-url("../assets/tray-dark.svg");
+    // 热键冲突时改成告警文案，鼠标悬停即可看到 —— 不打开设置界面也有迹可循
+    in-out property <string> tip: "Multipane";
+    tooltip: root.tip;
+
+    in property <bool> paused: false;
+    in property <string> pause-label: "暂停轮播";
+
+    callback open-ui();
+    callback open-manager();
+    callback next-now();
+    callback toggle-pause();
+    callback show-about();
+    callback quit-app();
+    callback tray-clicked();
+
+    // SystemTrayIcon 的 clicked 只在左键抬起时触发（Windows 后端不分单击/双击，双击会来两次）
+    clicked => {
+        root.tray-clicked();
+    }
+
+    Menu {
+        MenuItem {
+            title: "打开设置";
+            activated => {
+                root.open-ui();
+            }
+        }
+        MenuItem {
+            title: "分屏管理…";
+            activated => {
+                root.open-manager();
+            }
+        }
+        MenuItem {
+            title: "下一张壁纸";
+            activated => {
+                root.next-now();
+            }
+        }
+        MenuItem {
+            title: root.pause-label;
+            activated => {
+                root.toggle-pause();
+            }
+        }
+        MenuSeparator { }
+        MenuItem {
+            title: "关于";
+            activated => {
+                root.show-about();
+            }
+        }
+        MenuItem {
+            title: "退出";
+            activated => {
+                root.quit-app();
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 图标挑选窗口（开发工具，--icon-picker 启动）：同一图标给三种尺寸，模拟真实托盘显示
+// ---------------------------------------------------------------------------
+component IconRow inherits Rectangle {
+    in property <string> code;
+    in property <string> name;
+    in property <image> pic;
+
+    height: 78px;
+    border-radius: 8px;
+    background: #17191d;
+
+    HorizontalLayout {
+        padding: 10px;
+        spacing: 14px;
+
+        Text {
+            width: 26px;
+            text: code;
+            color: #2dd4bf;
+            font-size: 15px;
+            font-weight: 700;
+            vertical-alignment: center;
+        }
+        Rectangle {
+            width: 190px;
+            Text {
+                text: name;
+                color: #cbd5e1;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+        }
+        // 真实桌面尺寸参考：任务栏通知区域只有 16px / 20px
+        Rectangle {
+            width: 96px; height: 96px;
+            background: #22262c;
+            border-radius: 6px;
+            Image { source: root.pic; x: 12px; y: 12px; width: 72px; height: 72px; }
+        }
+        Rectangle {
+            width: 48px; height: 48px;
+            background: #22262c;
+            border-radius: 6px;
+            Image { source: root.pic; x: 12px; y: 12px; width: 24px; height: 24px; }
+        }
+        Rectangle {
+            width: 32px; height: 32px;
+            background: #22262c;
+            border-radius: 5px;
+            Image { source: root.pic; x: 8px; y: 8px; width: 16px; height: 16px; }
+        }
+        Rectangle { horizontal-stretch: 1; }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 托盘右键菜单（自绘窗口）
+//
+// Win32 原生 TrackPopupMenu 只吃系统主题，深色、圆角、入场动画三样都控制不了，
+// 所以改成自绘窗口：DWM 负责圆角裁切（不需要透明窗口，软件渲染器也能用），
+// 内容用 120ms 滑入 + 90ms 悬停过渡。
+// ---------------------------------------------------------------------------
+component MenuRow inherits Rectangle {
+    in property <string> label;
+    in property <bool> danger: false;
+    in property <bool> enabled: true;
+    callback activated();
+
+    height: 32px;
+    border-radius: 7px;
+    background: root.enabled && touch.has-hover ? (danger ? #55232b : #2b3340) : transparent;
+    animate background { duration: 90ms; easing: ease-out; }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => { root.activated(); }
+    }
+
+    Text {
+        x: 11px;
+        width: parent.width - 22px;
+        height: parent.height;
+        vertical-alignment: center;
+        text: root.label;
+        font-size: 13px;
+        color: !root.enabled ? #5b626e : root.danger ? #f2a6a6 : #e3e7ee;
+        overflow: elide;
+    }
+}
+
+export component TrayMenu inherits Window {
+    // 标题只用于 FindWindow 定位这个窗口，无边框下不可见
+    title: "MultipaneMenu";
+    no-frame: true;
+    always-on-top: true;
+    width: 190px;
+    // 6 行 + 1 条分隔线 + 内边距。改行数时这里和 main.rs 的 MENU_H 要一起改
+    height: 217px;
+    background: #1a1e26;
+    default-font-family: "Microsoft YaHei";
+
+    // Rust 侧 show() 之后置 true，触发入场动画
+    in-out property <bool> shown: false;
+    in property <bool> paused: false;
+    in property <string> pause-label: "暂停轮播";
+    // 壁纸功能关闭时，「下一张壁纸」「暂停轮播」置灰不可点
+    in property <bool> wallpaper-enabled: true;
+
+    callback open-ui();
+    callback open-manager();
+    callback next-now();
+    callback toggle-pause();
+    callback show-about();
+    callback quit-app();
+    callback dismiss();
+
+    fs := FocusScope {
+        key-released(event) => {
+            if (event.text == "\u{1b}") {
+                root.dismiss();
+                return accept;
+            }
+            return reject;
+        }
+
+        Rectangle {
+            width: 100%;
+            height: 100%;
+            y: root.shown ? 0px : 8px;
+            animate y { duration: 140ms; easing: ease-out; }
+
+            VerticalLayout {
+                padding: 6px;
+                spacing: 2px;
+
+                MenuRow {
+                    label: "打开设置";
+                    activated => { root.open-ui(); }
+                }
+                MenuRow {
+                    label: "分屏管理…";
+                    activated => { root.open-manager(); }
+                }
+                MenuRow {
+                    label: "下一张壁纸";
+                    enabled: root.wallpaper-enabled;
+                    activated => { root.next-now(); }
+                }
+                MenuRow {
+                    label: root.pause-label;
+                    enabled: root.wallpaper-enabled;
+                    activated => { root.toggle-pause(); }
+                }
+                Rectangle {
+                    height: 1px;
+                    background: #333b4a;
+                }
+                MenuRow {
+                    label: "关于";
+                    activated => { root.show-about(); }
+                }
+                MenuRow {
+                    label: "退出";
+                    danger: true;
+                    activated => { root.quit-app(); }
+                }
+            }
+        }
+    }
+
+    init => {
+        fs.focus();
+    }
+}
+
+export component IconPicker inherits Window {
+    title: "托盘图标候选";
+    width: 560px;
+    height: 580px;
+    background: #12161c;
+    default-font-family: "Microsoft YaHei";
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+
+        Text {
+            text: "托盘图标候选 · 右侧三种尺寸模拟任务栏通知区域";
+            color: #94a3b8;
+            font-size: 12px;
+        }
+
+        IconRow {
+            code: "A"; name: "双屏实心";
+            pic: @image-url("../assets/icons/a-solid-dual.svg");
+        }
+        IconRow {
+            code: "B"; name: "双屏描边";
+            pic: @image-url("../assets/icons/b-outline-dual.svg");
+        }
+        IconRow {
+            code: "C"; name: "屏中山景（镂空）";
+            pic: @image-url("../assets/icons/c-landscape-in-screen.svg");
+        }
+        IconRow {
+            code: "D"; name: "主屏实心 + 副屏叠放";
+            pic: @image-url("../assets/icons/d-overlap-panels.svg");
+        }
+        IconRow {
+            code: "E"; name: "屏幕 + 同步箭头";
+            pic: @image-url("../assets/icons/e-sync-arrows.svg");
+        }
+        IconRow {
+            code: "F"; name: "极简几何（两方块 + 中点）";
+            pic: @image-url("../assets/icons/f-minimal-geometric.svg");
+        }
+    }
+}

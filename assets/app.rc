@@ -1,0 +1,35 @@
+﻿// 让任务管理器、文件属性、任务栏悬浮提示都显示「Multipane」。
+// 没有这段 VERSIONINFO 时，资源管理器/任务管理器只能退回显示文件名 multipane.exe。
+// 常量全部用数值，不依赖 windows.h，rc.exe 无需 INCLUDE 环境。
+// 本文件必须以 UTF-8 with BOM 保存，并由 rc.exe /c 65001 编译，否则中文会变乱码。
+
+1 ICON "app.ico"
+
+1 VERSIONINFO
+FILEVERSION     0,1,0,0
+PRODUCTVERSION  0,1,0,0
+FILEFLAGSMASK   0x3fL
+FILEFLAGS       0x0L
+FILEOS          0x40004
+FILETYPE        0x1
+FILESUBTYPE     0x0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "CompanyName",      "Multipane"
+            VALUE "FileDescription",  "Multipane"
+            VALUE "FileVersion",      "1.0.0.0"
+            VALUE "InternalName",     "multipane"
+            VALUE "LegalCopyright",   "Copyright (C) 2026"
+            VALUE "OriginalFilename", "multipane.exe"
+            VALUE "ProductName",      "Multipane"
+            VALUE "ProductVersion",   "1.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0804, 1200
+    END
+END

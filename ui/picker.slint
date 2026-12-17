@@ -1,0 +1,703 @@
+// 分屏选择层：热键唤起后**居中**浮在光标所在的那块屏上（不是全屏遮罩），
+// 列出可摆放窗口。每张卡片底部按**每块屏一行**提供区域按钮：
+// 每屏三个区 = 全屏 + 两半，横屏两半是左/右，竖屏两半是上/下（由 Rust 侧按当前显示器生成）；
+// 点卡片本体 = 主屏全屏。
+// 卡片每页 6 张（3 列 × 2 行），窗口超过 6 个时底部有翻页按钮（也可用 ←/→、PageUp/PageDown）。
+//
+// 五条刻意的取舍：
+// 1. 背景**不透明**。亚克力/透明合成都要求窗口带 alpha 表面，而 alpha 表面
+//    必须换 GPU 渲染器；实测同一份程序私有内存 9.9 MB → 93.3 MB，亚克力本身
+//    只占 0 MB。贵的是渲染器，不是那层模糊。v0.4.1 留了个 `acrylic` 开关做
+//    A/B 度量（`--picker --acrylic`），默认关闭。
+// 2. 区域按钮**悬停浮现**（v0.5.3 起）：卡片常态只留标题和放大的缩略图；
+//    当前高亮/选中的卡片在底部淡入一块浮层显示区域按钮。浮层只是把已有按钮
+//    从常显改成按 active 显隐，不新增图片、模型或后台任务；hover 本来就要重绘
+//    边框高亮，没有增加新的重绘触发源。浮层盖住缩略图下沿，因此仍要在浮层
+//    空白处吃掉点击，避免穿透触发“点卡片=主屏全屏”。
+// 3. 卡片高度**固定 248px**（不再随区域行数增长）；区域行再多也只在浮层里加高；
+//    窗口宽度固定 1032、高度按当前页卡片行数在 372 / 634 之间变化，四周只留
+//    16px 深色边距。
+// 4. 键盘数字键仍然作用在 active 卡上；默认选中的第一张卡也带浮层，所以键盘
+//    操作始终有稳定的视觉对应。
+// 5. **美学规范（v0.5.5）**：外框 12px 圆角（v0.5.5 16 → v0.5.7 15 → v0.5.8 12，Win32 窗口区域裁出，
+//    见 panel.rs 的 `apply_picker_region`，与卡片圆角 12px 保持一致）；区域按钮改为彩色底膜 + 彩边
+//    + 近白字 + 色点；字号按 16 / 13 / 12 / 11 四级排；动效只动
+//    opacity / background / border-color / y，时长 90~140ms，停下即无重绘。
+
+// 一张卡片的数据。thumb 为空时界面退化成"图标 + 标题"，
+// 对应 PrintWindow 抓不到画面的程序（Chrome/Electron/UWP/最小化窗口）。
+export struct PickerCard {
+    title: string,
+    exe: string,
+    mono: string,
+    thumb: image,
+    has-thumb: bool,
+    note: string,
+    ready: bool,
+}
+
+// 一块屏的区域行：三个按钮 = 全屏 / 第一半 / 第二半，
+// base 是这一行第一个区域号，后两个依次是 base+1、base+2。
+export struct ZoneRow {
+    l0: string,
+    l1: string,
+    l2: string,
+    base: int,
+}
+
+// 三个区域按钮之一。颜色只用固定的深色系，不跟随系统主题 ——
+// 这一层本身就是固定深色的覆盖层，跟随主题反而会出现浅底白字。
+//
+// v0.5.5：彩色底膜 = 槽位色约 16% 透明底 + 约 55% 彩边 + 近白字 + 6px 色点。
+// 四态全部由 accent 派生的 alpha 层级（transparentize 的 amount = 1 - 不透明度）：
+//   默认 底膜 16% / 边 55%；悬停 30% / 85%；按下 42% / 100%；不可用回到深灰。
+component ZoneButton inherits Rectangle {
+    in property <string> label;
+    in property <color> accent;
+    in property <bool> ready: false;
+    callback picked();
+
+    height: 34px;
+    border-radius: 9px;
+    border-width: 1px;
+    border-color: !root.ready ? #2a3240
+        : ta.pressed ? root.accent
+        : ta.has-hover ? root.accent.transparentize(0.15)
+        : root.accent.transparentize(0.45);
+    background: !root.ready ? #1a1f27
+        : ta.pressed ? root.accent.transparentize(0.58)
+        : ta.has-hover ? root.accent.transparentize(0.70)
+        : root.accent.transparentize(0.84);
+    animate background { duration: 90ms; easing: ease-out; }
+    animate border-color { duration: 90ms; easing: ease-out; }
+
+    // cross-axis-alignment 必须显式写 center：HorizontalLayout 默认沿交叉轴
+    // stretch，色点（固定 6px）和 Text 都会贴到按钮顶部，视觉上文字偏上、
+    // 色点压在描边上（v0.5.5 的“按钮字符不居中”）。
+    HorizontalLayout {
+        alignment: center;
+        cross-axis-alignment: center;
+        spacing: 7px;
+
+        Rectangle {
+            width: 6px;
+            height: 6px;
+            border-radius: 3px;
+            background: !root.ready ? #49525f
+                : ta.pressed ? root.accent.brighter(0.35)
+                : ta.has-hover ? root.accent.brighter(0.22)
+                : root.accent.brighter(0.10);
+            animate background { duration: 90ms; easing: ease-out; }
+        }
+
+        Text {
+            text: root.label;
+            color: !root.ready ? #56606f
+                : ta.has-hover || ta.pressed ? #f4f8ff
+                : #e9eff8;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+            // 卡片被压窄时宁可省略，也不要折成两行
+            overflow: elide;
+            animate color { duration: 90ms; easing: ease-out; }
+        }
+    }
+
+    ta := TouchArea {
+        enabled: root.ready;
+        mouse-cursor: pointer;
+        clicked => {
+            root.picked();
+        }
+    }
+}
+
+component Card inherits Rectangle {
+    in property <PickerCard> data;
+    in property <int> index: 0;
+    // 鼠标悬停或键盘选中的那张卡：边框亮一档，数字键就作用在它身上
+    in property <bool> active: false;
+    // 每块屏一行区域按钮（主屏、副屏各自按横竖屏生成）
+    in property <[ZoneRow]> zones;
+    // 亚克力实验开关：只在 --acrylic 下为 true，卡片底色带一点透明让模糊透上来
+    in property <bool> acrylic: false;
+    callback place(zone: int);
+    // 点卡片本体 = 默认动作（主屏全屏），不用非得去点区域按钮
+    callback pick-default(index: int);
+    callback hovered(index: int);
+    // 滚轮翻页：delta = -1 上一页 / +1 下一页
+    callback scrolled(delta: int);
+
+    // 固定高度：内边距 20 + 标题 32 + 间距 8 + 缩略图 188 = 248px。
+    // 标题从 24 加高到 32 是为了容纳 13px 标题 + 11px 进程名两行，缩略图相应少 8px。
+    height: 248px;
+    // 与窗口外框同心同值 12px（卡片和外框圆角保持一致）
+    border-radius: 12px;
+    background: root.acrylic ? #1b1e24e0
+        : root.active ? #1c2331
+        : #1b202a;
+    border-width: root.active ? 2px : 1px;
+    border-color: root.active ? #5b8def : ta.has-hover ? #4a5361 : #2b3340;
+    animate background { duration: 120ms; easing: ease-out; }
+    animate border-color { duration: 120ms; easing: ease-out; }
+
+    // 卡片本体：hover 换边框，点击走默认动作。
+    // 三个区域按钮各自在上层有自己的 TouchArea，点按钮不会漏到这里。
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        // 悬停切换当前卡：必须用 pointer-event，不能用 moved ——
+        // Slint 的 TouchArea.moved 只在按住鼠标（ grabbed ）时才回调，
+        // 普通悬停不会触发；pointer-event 的 Move 才随鼠标移动持续上报。
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.move && !root.active {
+                root.hovered(root.index);
+            }
+        }
+        clicked => {
+            root.pick-default(root.index);
+        }
+        // 滚轮翻页：向下滚 = 下一页，向上滚 = 上一页。在卡片上滚动即可，
+        // 空白区域/状态栏不处理（不影响点击）。
+        scroll-event(event) => {
+            if event.delta-y < 0px {
+                root.scrolled(1);
+                return accept;
+            }
+            if event.delta-y > 0px {
+                root.scrolled(-1);
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    VerticalLayout {
+        padding: 10px;
+        spacing: 8px;
+
+        // 标题行：图标 + 标题（13px/600）+ 进程名（11px）
+        // 图标 22px 与右侧两行文字（17+1+14=32）混排，需要交叉轴居中，
+        // 否则图标会贴到行顶（HorizontalLayout 默认 stretch）。
+        HorizontalLayout {
+            height: 32px;
+            spacing: 8px;
+            cross-axis-alignment: center;
+
+            Rectangle {
+                width: 22px;
+                height: 22px;
+                border-radius: 6px;
+                background: root.active ? #2c3b57 : #2a3342;
+                animate background { duration: 120ms; easing: ease-out; }
+                Text {
+                    text: root.data.mono;
+                    color: root.active ? #e8efff : #dfe7f1;
+                    font-size: 11px;
+                    font-weight: 600;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    width: parent.width;
+                    height: parent.height;
+                }
+            }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                spacing: 1px;
+                // min-width: 0 必须写：`overflow: elide` 只影响绘制，不影响 preferred
+                // 宽度计算 —— 不写这条，长标题（比如 Chrome 那串 80 字）会把整张卡片
+                // 撑宽，同一行的另外两张被压窄，按钮文字挤成两行。
+                Text {
+                    text: root.data.title;
+                    color: #eef2f8;
+                    font-size: 13px;
+                    font-weight: 600;
+                    height: 17px;
+                    overflow: elide;
+                    min-width: 0px;
+                }
+                Text {
+                    text: root.data.exe;
+                    color: #7d8898;
+                    font-size: 11px;
+                    height: 14px;
+                    overflow: elide;
+                    min-width: 0px;
+                }
+            }
+        }
+
+        // 画面：有缩略图就用缩略图，没有就铺一块底色写进程名。
+        // 区域按钮在底部浮层后，这里放大到 188px。
+        Rectangle {
+            height: 188px;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: #1d2430;
+            background: #0f1219;
+            clip: true;
+
+            if root.data.has-thumb: Image {
+                source: root.data.thumb;
+                image-fit: cover;
+                width: parent.width;
+                height: parent.height;
+            }
+            if !root.data.has-thumb: Text {
+                text: root.data.exe;
+                color: #3d4756;
+                font-size: 13px;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+                width: parent.width;
+                height: parent.height;
+            }
+            if root.data.note != "": Rectangle {
+                x: parent.width - self.width - 8px;
+                y: 8px;
+                width: 74px;
+                height: 20px;
+                border-radius: 10px;
+                background: #12141ad8;
+                border-width: 1px;
+                border-color: #262e3c;
+                Text {
+                    text: root.data.note;
+                    color: #a3aebd;
+                    font-size: 11px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                    width: parent.width;
+                    height: parent.height;
+                }
+            }
+        }
+
+    }
+
+    // 悬停浮层：每块屏一行：全屏 / 左或上 / 右或下。
+    // 颜色按槽位固定：全屏蓝、第一半青、第二半橙。
+    //
+    // 绝对定位盖在卡片底部（与缩略图下沿对齐），只在 active（悬停/选中）时淡入；
+    // 上滑 6px 与淡入共用同一个 `reveal`：y 表达式里带 (1 - reveal)，收回时自动反向。
+    // 卡片高度固定，区域行数再多也只是浮层变高（最多 6 块屏仍能完整落在卡内）。
+    overlay := Rectangle {
+        x: 10px;
+        y: root.height - self.height - 10px + (1 - reveal) * 6px;
+        width: parent.width - 20px;
+        height: root.zones.length * 34px + Math.max(0, root.zones.length - 1) * 6px + 12px;
+        border-radius: 12px;
+        background: #10151ef5;
+        border-width: 1px;
+        border-color: #3a4557;
+        opacity: reveal;
+        visible: reveal > 0.01;
+        property <float> reveal: root.active ? 1.0 : 0.0;
+        animate reveal { duration: 140ms; easing: ease-out; }
+
+        // 吃掉落在浮层空白和按钮间隙上的点击，避免穿透到卡片本体触发“主屏全屏”。
+        // 滚轮照常转发给卡片做翻页；按钮自己的 TouchArea 声明在后面，命中优先。
+        TouchArea {
+            scroll-event(event) => {
+                if event.delta-y < 0px {
+                    root.scrolled(1);
+                    return accept;
+                }
+                if event.delta-y > 0px {
+                    root.scrolled(-1);
+                    return accept;
+                }
+                return reject;
+            }
+        }
+
+        VerticalLayout {
+            padding: 6px;
+            spacing: 6px;
+
+            for row in root.zones : HorizontalLayout {
+                spacing: 6px;
+                ZoneButton {
+                    label: row.l0;
+                    accent: #5b8def;
+                    ready: root.data.ready;
+                    horizontal-stretch: 1;
+                    picked => {
+                        root.place(row.base);
+                    }
+                }
+                ZoneButton {
+                    label: row.l1;
+                    accent: #2dd4bf;
+                    ready: root.data.ready;
+                    horizontal-stretch: 1;
+                    picked => {
+                        root.place(row.base + 1);
+                    }
+                }
+                ZoneButton {
+                    label: row.l2;
+                    accent: #f5a623;
+                    ready: root.data.ready;
+                    horizontal-stretch: 1;
+                    picked => {
+                        root.place(row.base + 2);
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component PickerWindow inherits Window {
+    // 与 main.rs 的 PICKER_TITLE 一致：置前 / 摆位都靠标题 FindWindow
+    title: "分屏管理";
+    no-frame: true;
+    always-on-top: true;
+
+    // 固定尺寸，居中显示在光标所在那块屏上。
+    //
+    // 原本想做"铺满整屏的遮罩"，但 Slint 的 set_size 在无边框窗口上不生效：
+    // 物理窗口被 SetWindowPos 放大后，Slint 仍然按旧尺寸绘制，只有左上角一小块有内容。
+    // 与其为了全屏去折腾 winit 的 surface，不如按"性能优先"直接定尺寸：
+    // 渲染面积从 250 万像素降到 78 万，内存和重绘都省一大截，功能一模一样。
+    //
+    // 注意不要在这里同时写 min-width / max-width：三者同写会让窗口失去可调性
+    // （v0.2.4 在设置窗口上踩过）。
+    width: 1032px;
+    // 当前页卡片行数：满页最多 6 张（2 行），空页或 1~3 张时为 1 行。
+    // 不用除法算：Slint 的 `/` 是浮点除法，8/3=2.666 会把高度算成 808px。
+    property <int> card-rows: root.cards.length > 3 ? 2 : 1;
+    // 高度跟着卡片行数走：单行 372、两行（满页 6 张）634。
+    // 上下左右各留 16px 深色边距（1000px 网格 + 2×16 = 1032），
+    // 内容少了也不留一大圈空边。与 panel.rs 的 picker_logical_height 保持一致。
+    height: 110px + 262px * root.card-rows;
+    background: root.acrylic ? transparent : #14171d;
+    default-font-family: "Microsoft YaHei UI";
+    default-font-size: 13px;
+
+    // 尺寸已经在上面写死（1032×634/372），这里不要再写 min-width / min-height：
+    // 与写死的尺寸同写会让布局互相打架（v0.2.4 在设置窗口上踩过同一个坑）。
+    in property <[PickerCard]> cards;
+    // 每块屏一行区域定义（由 Rust 按当前显示器方向生成）
+    in property <[ZoneRow]> zone-rows;
+    // 分页状态：page 从 0 起；page-count 至少 1；total-windows 是全量窗口数（不是当前页卡片数）
+    in property <int> page: 0;
+    in property <int> page-count: 1;
+    in property <int> total-windows: 0;
+    in property <string> status: "";
+    in property <bool> status-error: false;
+    in property <string> hotkey-label: "";
+    // 亚克力（Mica/Acrylic）实验开关。默认 false —— 不透明背景是"低占用"的前提：
+    // 透明窗口要求 GPU 渲染器，实测常驻私有内存 9.9 MB → 93.3 MB（亚克力本身 0 MB）。
+    // 只有 `--picker --acrylic` 这条度量命令会打开它。
+    in-out property <bool> acrylic: false;
+    // 当前选中的卡片（鼠标悬停即切换）。键盘 1/2/3 作用在这张卡上。
+    in-out property <int> selected: 0;
+
+    callback place(index: int, zone: int);
+    // 点卡片本体：zone 固定为主屏全屏
+    callback pick_default(index: int);
+    callback cancel();
+    // 翻页：delta = -1 上一页 / +1 下一页
+    callback page_step(delta: int);
+
+    // 根是带圆角的 Rectangle：外框 12px 圆角 + 1px 描边，和卡片圆角一致。
+    // 尺寸用显式常量/公式，不引用 parent.width，避免"按内容自适应"的循环。
+    Rectangle {
+        width: 1032px;
+        height: 110px + 262px * root.card-rows;
+        border-radius: 12px;
+        background: root.acrylic ? transparent : #14171d;
+        border-width: root.acrylic ? 0px : 1px;
+        border-color: #2b3442;
+
+        // 根布局填满圆角矩形，四周只留 16px 深色边距（旧版左右 40 / 上 46 / 下 34）。
+        // 高度账：16×2 边距 + 标题 30 + 两段间距 14×2 + 网格 510 + 底栏 34 = 634；
+        // 单行卡片时网格 248，合计 372。与 panel.rs 的 picker_logical_height 一致。
+        VerticalLayout {
+            width: parent.width;
+            height: parent.height;
+            padding: 16px;
+            spacing: 14px;
+            alignment: center;
+
+            // 头部 30px：标题 16/600 + 窗口数胶囊 + 操作提示 + 关闭按钮
+            // 胶囊 22px 矮于 30px 行高，交叉轴居中（默认 stretch 会让它贴顶）。
+            HorizontalLayout {
+                height: 30px;
+                spacing: 10px;
+                cross-axis-alignment: center;
+
+                Text {
+                    text: "选择窗口，指定它落在哪块区域";
+                    color: #f0f4f9;
+                    font-size: 16px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                Rectangle {
+                    width: 78px;
+                    height: 22px;
+                    border-radius: 11px;
+                    background: #1c212a;
+                    border-width: 1px;
+                    border-color: #2a3240;
+                    Text {
+                        text: root.total-windows + " 个窗口";
+                        color: #a9b4c3;
+                        font-size: 12px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        width: parent.width;
+                        height: parent.height;
+                    }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Text {
+                    text: "悬停卡片显示分屏区 · 点卡片 = 主屏全屏 · 数字键 = 区域 · ←/→ 翻页 · 点外面或 " + root.hotkey-label + " 收起";
+                    color: #7e8897;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+                Rectangle {
+                    width: 60px;
+                    height: 30px;
+                    border-radius: 8px;
+                    background: close-ta.pressed ? #2c3646 : close-ta.has-hover ? #242c39 : #1c212a;
+                    border-width: 1px;
+                    border-color: close-ta.pressed ? #44526a : close-ta.has-hover ? #3a4658 : #2d3644;
+                    animate background { duration: 90ms; easing: ease-out; }
+                    animate border-color { duration: 90ms; easing: ease-out; }
+                    Text {
+                        text: "关闭";
+                        color: #d3dbe6;
+                        font-size: 12.5px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        width: parent.width;
+                        height: parent.height;
+                    }
+                    close-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.cancel();
+                        }
+                    }
+                }
+            }
+
+            // 卡片网格：固定 3 列，最多两行（6 张）。卡片高度固定 248px。
+            HorizontalLayout {
+                alignment: center;
+
+                // 宽度写死，不要用 min(parent.width, …)：HorizontalLayout 的宽度本身
+                // 又取决于子元素的 preferred，会形成循环，最后三张卡片宽度各不一样
+                grid := VerticalLayout {
+                    width: 1000px;
+                    spacing: 14px;
+
+                    for r in (root.cards.length + 2) / 3: HorizontalLayout {
+                        spacing: 14px;
+                        for c in 3: Card {
+                            visible: r * 3 + c < root.cards.length;
+                            // 固定列宽，不用 horizontal-stretch。
+                            // 写死 324 = (1000 - 2*14) / 3 之后三列严格对齐。
+                            width: 324px;
+                            index: r * 3 + c;
+                            active: root.selected == r * 3 + c;
+                            acrylic: root.acrylic;
+                            zones: root.zone-rows;
+                            data: root.cards[r * 3 + c];
+                            hovered(i) => {
+                                root.selected = i;
+                            }
+                            place(zone) => {
+                                root.place(r * 3 + c, zone);
+                            }
+                            pick-default(i) => {
+                                root.pick_default(i);
+                            }
+                            scrolled(d) => {
+                                root.page_step(d);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 状态栏 + 翻页条：同一行。状态条占满剩余宽度，翻页控件只在多页时出现。
+            HorizontalLayout {
+                alignment: center;
+
+                HorizontalLayout {
+                    width: 1000px;
+                    height: 34px;
+                    spacing: 8px;
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+                        height: 34px;
+                        border-radius: 10px;
+                        background: root.status-error ? #2a1e20 : #191e27;
+                        border-width: 1px;
+                        border-color: root.status-error ? #4a2b2f : #252d3a;
+
+                        Text {
+                            text: root.status;
+                            color: root.status-error ? #f2a6a6 : #8d98a8;
+                            font-size: 12px;
+                            x: 12px;
+                            width: parent.width - 24px;
+                            height: parent.height;
+                            vertical-alignment: center;
+                            overflow: elide;
+                        }
+                    }
+
+                    // 翻页控件只在多页时参与布局。用 if 而不是 visible：
+                    // Slint 里 visible:false 仍然占位，单页时会在右侧留出一段空白。
+                    if root.page-count > 1 : HorizontalLayout {
+                        spacing: 8px;
+
+                        // 上一页
+                        Rectangle {
+                            width: 76px;
+                            height: 34px;
+                            border-radius: 9px;
+                            border-width: 1px;
+                            border-color: root.page > 0 ? (prev-ta.has-hover ? #3a4658 : #2e3846) : #222a35;
+                            background: root.page <= 0 ? #171b22
+                                : prev-ta.pressed ? #2c3646
+                                : prev-ta.has-hover ? #242c39
+                                : #1b212b;
+                            animate background { duration: 90ms; easing: ease-out; }
+                            animate border-color { duration: 90ms; easing: ease-out; }
+                            Text {
+                                text: "‹ 上一页";
+                                color: root.page > 0 ? #d3dbe6 : #4c5563;
+                                font-size: 12.5px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                width: parent.width;
+                                height: parent.height;
+                            }
+                            prev-ta := TouchArea {
+                                enabled: root.page > 0;
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.page_step(-1);
+                                }
+                            }
+                        }
+
+                        // 页码：胶囊底
+                        Rectangle {
+                            width: 56px;
+                            height: 34px;
+                            border-radius: 9px;
+                            background: #191e27;
+                            Text {
+                                text: (root.page + 1) + " / " + root.page-count;
+                                color: #b9c3d1;
+                                font-size: 12.5px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                width: parent.width;
+                                height: parent.height;
+                            }
+                        }
+
+                        // 下一页
+                        Rectangle {
+                            width: 76px;
+                            height: 34px;
+                            border-radius: 9px;
+                            border-width: 1px;
+                            border-color: root.page + 1 < root.page-count ? (next-ta.has-hover ? #3a4658 : #2e3846) : #222a35;
+                            background: root.page + 1 >= root.page-count ? #171b22
+                                : next-ta.pressed ? #2c3646
+                                : next-ta.has-hover ? #242c39
+                                : #1b212b;
+                            animate background { duration: 90ms; easing: ease-out; }
+                            animate border-color { duration: 90ms; easing: ease-out; }
+                            Text {
+                                text: "下一页 ›";
+                                color: root.page + 1 < root.page-count ? #d3dbe6 : #4c5563;
+                                font-size: 12.5px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                                width: parent.width;
+                                height: parent.height;
+                            }
+                            next-ta := TouchArea {
+                                enabled: root.page + 1 < root.page-count;
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    root.page_step(1);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 键盘接收器。零尺寸，不参与视觉，只负责拿焦点。
+            // Window 本身没有 key-pressed，必须由 FocusScope 收。
+            keys := FocusScope {
+                width: 0;
+                height: 0;
+
+                key-pressed(event) => {
+                    // 作用在"当前高亮的那张卡"上，而不是永远第一张：
+                    // 鼠标移到第三张再按 1，就该摆第三张，和点击一致。
+                    // 区域号顺序按屏排：1~3 主屏全屏/第一半/第二半，4~6 副屏，以此类推（最多 6）。
+                    let idx = root.selected;
+                    let total = root.zone-rows.length * 3;
+                    if event.text == "1" && total > 0 {
+                        root.place(idx, 0);
+                        return accept;
+                    }
+                    if event.text == "2" && total > 1 {
+                        root.place(idx, 1);
+                        return accept;
+                    }
+                    if event.text == "3" && total > 2 {
+                        root.place(idx, 2);
+                        return accept;
+                    }
+                    if event.text == "4" && total > 3 {
+                        root.place(idx, 3);
+                        return accept;
+                    }
+                    if event.text == "5" && total > 4 {
+                        root.place(idx, 4);
+                        return accept;
+                    }
+                    if event.text == "6" && total > 5 {
+                        root.place(idx, 5);
+                        return accept;
+                    }
+                    // 翻页：左/PageUp 上一页，右/PageDown 下一页（Slint 特殊键码见 key_codes）
+                    if event.text == "\u{F702}" || event.text == "\u{F72C}" {
+                        root.page_step(-1);
+                        return accept;
+                    }
+                    if event.text == "\u{F703}" || event.text == "\u{F72D}" {
+                        root.page_step(1);
+                        return accept;
+                    }
+                    if event.text == "\u{1b}" {
+                        root.cancel();
+                        return accept;
+                    }
+                    reject
+                }
+            }
+        }
+    }
+
+    init => {
+        keys.focus();
+    }
+}

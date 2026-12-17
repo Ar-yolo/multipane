@@ -1,0 +1,25 @@
+# 统一换行，避免 Windows 上 CRLF/LF 混提交
+* text=auto
+
+# 源码与配置：一律 LF
+*.rs         text eol=lf
+*.slint      text eol=lf
+*.toml       text eol=lf
+*.lock       text eol=lf
+*.md         text eol=lf
+*.json       text eol=lf
+*.svg        text eol=lf
+*.py         text eol=lf
+.gitignore   text eol=lf
+.gitattributes text eol=lf
+
+# Windows 专用文件：保留 CRLF
+*.rc   text eol=crlf
+*.ps1  text eol=crlf
+*.txt  text eol=crlf
+
+# 二进制
+*.png  binary
+*.ico  binary
+*.zip  binary
+*.exe  binary

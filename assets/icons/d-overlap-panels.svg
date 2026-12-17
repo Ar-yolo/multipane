@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+  <!-- 主屏实心 + 副屏轮廓，表示"同一张图铺满两台" -->
+  <rect x="1.8" y="4.9" width="12.4" height="11.2" rx="1.7" fill="#f8fafc"/>
+  <rect x="11.4" y="7.6" width="10.8" height="9.6" rx="1.7" fill="#12181f" stroke="#f8fafc" stroke-width="1.7"/>
+  <rect x="7.4" y="18.6" width="9.2" height="1.8" rx="0.9" fill="#f8fafc"/>
+</svg>
