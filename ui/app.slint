@@ -1,7 +1,8 @@
 // Multipane · 设置界面
 // 配色由 Palette.color-scheme 锁定为深色，不跟随系统主题，避免浅色控件落在深色背景上。
+// 视觉规范：深色侧栏（208px）+ 卡片式内容区，主色 #3F5FE1（rgb 63, 95, 225）。
 
-import { Button, CheckBox, LineEdit, SpinBox, ListView, AboutSlint, Palette } from "std-widgets.slint";
+import { LineEdit, ListView, Palette } from "std-widgets.slint";
 
 // 分屏选择层单独成文件，但必须被主文件引用才会进编译单元（build.rs 只编译 app.slint）。
 // 引用之外还要再 export 一次：Rust 侧代码只包含**主文件导出**的组件，
@@ -18,16 +19,672 @@ export struct WallpaperItem {
     active: bool,
 }
 
-// 单个缩略图卡片
+// 显示器列表的一行。由 Rust 侧在「打开设置 / 切到窗口分屏页」时现枚举
+// display::enumerate() 填充，不装常驻监听。
+export struct MonitorRow {
+    label: string,
+    size: string,
+    scale: string,
+    orientation: string,
+    primary: bool,
+}
+
+// ---------------------------------------------------------------------------
+// 基础控件（自绘，不依赖 std-widgets 的默认样式）
+// ---------------------------------------------------------------------------
+
+// 开关：38×22，开启为主色
+component Switch inherits Rectangle {
+    in property <bool> checked: false;
+    in property <bool> enabled: true;
+    callback toggled(bool);
+
+    width: 38px;
+    height: 22px;
+    border-radius: 11px;
+    background: !root.enabled ? #2e3238 : (root.checked ? #3F5FE1 : #3a3f47);
+    animate background { duration: 110ms; easing: ease-out; }
+
+    Rectangle {
+        width: 18px;
+        height: 18px;
+        y: 2px;
+        x: root.checked ? 18px : 2px;
+        border-radius: 9px;
+        background: root.enabled ? #e8eaee : #8b93a1;
+        animate x { duration: 110ms; easing: ease-out; }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.toggled(!root.checked);
+        }
+    }
+}
+
+// 线框图标：24 视图框，按元素大小缩放。图标路径与设计稿的 SVG 同源。
+component Icon inherits Path {
+    in property <length> sz: 16px;
+    in property <brush> tint: #8b93a1;
+
+    width: root.sz;
+    height: root.sz;
+    viewbox-x: 0;
+    viewbox-y: 0;
+    viewbox-width: 24;
+    viewbox-height: 24;
+    stroke: root.tint;
+    stroke-width: 1.8px;
+    fill: transparent;
+    stroke-line-cap: round;
+    stroke-line-join: round;
+}
+
+component IconImage inherits Icon {
+    commands: "M5 4 L19 4 C20.1 4 21 4.9 21 6 L21 18 C21 19.1 20.1 20 19 20 L5 20 C3.9 20 3 19.1 3 18 L3 6 C3 4.9 3.9 4 5 4 Z M7 9.5 C7 8.7 7.7 8 8.5 8 C9.3 8 10 8.7 10 9.5 C10 10.3 9.3 11 8.5 11 C7.7 11 7 10.3 7 9.5 Z M4 16.5 L9 11.5 L13 15.5 L16 12.5 L20 16.5";
+}
+component IconSplit inherits Icon {
+    commands: "M5 4 L19 4 C20.1 4 21 4.9 21 6 L21 18 C21 19.1 20.1 20 19 20 L5 20 C3.9 20 3 19.1 3 18 L3 6 C3 4.9 3.9 4 5 4 Z M12 4 L12 20 M15.5 8 L18.5 8";
+}
+component IconSliders inherits Icon {
+    commands: "M4 7 L14 7 M18 7 L20 7 M4 12 L6 12 M10 12 L20 12 M4 17 L14 17 M18 17 L20 17 M14 7 C14 5.9 14.9 5 16 5 C17.1 5 18 5.9 18 7 C18 8.1 17.1 9 16 9 C14.9 9 14 8.1 14 7 Z M6 12 C6 10.9 6.9 10 8 10 C9.1 10 10 10.9 10 12 C10 13.1 9.1 14 8 14 C6.9 14 6 13.1 6 12 Z M14 17 C14 15.9 14.9 15 16 15 C17.1 15 18 15.9 18 17 C18 18.1 17.1 19 16 19 C14.9 19 14 18.1 14 17 Z";
+}
+component IconInfo inherits Icon {
+    commands: "M12 3 C16.97 3 21 7.03 21 12 C21 16.97 16.97 21 12 21 C7.03 21 3 16.97 3 12 C3 7.03 7.03 3 12 3 Z M12 11 L12 16 M12 8 L12 8.01";
+}
+component IconMonitor inherits Icon {
+    commands: "M4.5 4 L19.5 4 C20.6 4 21.5 4.9 21.5 6 L21.5 15 C21.5 16.1 20.6 17 19.5 17 L4.5 17 C3.4 17 2.5 16.1 2.5 15 L2.5 6 C2.5 4.9 3.4 4 4.5 4 Z M8 20 L16 20 M12 17 L12 20";
+}
+component IconCheck inherits Icon {
+    commands: "M5 12 L9.5 16.5 L19 7";
+}
+component IconPauseCircle inherits Icon {
+    commands: "M12 3 C16.97 3 21 7.03 21 12 C21 16.97 16.97 21 12 21 C7.03 21 3 16.97 3 12 C3 7.03 7.03 3 12 3 Z M10 9 L10 15 M15 9 L15 15";
+}
+
+// 按钮：高 32 圆角 8，主按钮主色底白字
+component Btn inherits Rectangle {
+    in property <string> text;
+    in property <string> icon: "";
+    in property <bool> primary: false;
+    in property <bool> ghost: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: 84px;
+    height: 32px;
+    border-radius: 8px;
+    border-width: 1px;
+    opacity: root.enabled ? 1.0 : 0.55;
+    background: root.primary
+        ? (root.enabled && touch.has-hover ? #4E6EF0 : #3F5FE1)
+        : (root.ghost
+            ? (touch.has-hover ? #232730 : transparent)
+            : (root.enabled && touch.has-hover ? #2e333b : #272b32));
+    border-color: root.primary ? #3F5FE1 : (root.ghost ? #343941 : #363b44);
+    animate background { duration: 90ms; easing: ease-out; }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        spacing: 6px;
+        alignment: center;
+        if root.icon != "" : Icon {
+            sz: 15px;
+            cross-axis-self-alignment: center;
+            tint: root.primary ? #ffffff : #b6bdc8;
+            commands: root.icon;
+        }
+        Text {
+            text: root.text;
+            color: root.primary ? #ffffff : (root.ghost ? #b6bdc8 : #dfe5ec);
+            font-size: 12.5px;
+            font-weight: root.primary ? 600 : 500;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// 键帽：1px 边框 + 底部 2px 加厚，等宽字体
+component Keycap inherits Rectangle {
+    in property <string> text;
+
+    width: 54px;
+    height: 38px;
+    border-radius: 8px;
+    background: #262b32;
+    border-color: #3a4049;
+    border-width: 1px;
+    Text {
+        x: 0;
+        y: 1px;
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        color: #eef1f4;
+        font-size: 13px;
+        font-weight: 600;
+        font-family: "Consolas";
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component CardTitle inherits HorizontalLayout {
+    in property <string> text;
+    in property <string> icon: "";
+
+    spacing: 7px;
+    cross-axis-alignment: center;
+    if root.icon != "" : Rectangle {
+        width: 16px;
+        height: 16px;
+        Icon {
+            sz: 16px;
+            tint: #8b93a1;
+            commands: root.icon;
+        }
+    }
+    Text {
+        text: root.text;
+        font-size: 14px;
+        font-weight: 600;
+        color: #eef1f4;
+        vertical-alignment: center;
+    }
+}
+
+component PageTitle inherits VerticalLayout {
+    in property <string> title;
+    in property <string> sub;
+
+    spacing: 2px;
+    alignment: center;
+    Text {
+        text: root.title;
+        font-size: 20px;
+        font-weight: 700;
+        color: #eef1f4;
+    }
+    Text {
+        text: root.sub;
+        font-size: 12px;
+        color: #8b93a1;
+    }
+}
+
+component PingPill inherits Rectangle {
+    in property <string> label;
+    in property <color> fg: #34d399;
+    in property <color> bg: #16281f;
+    in property <color> line: #1e4a37;
+
+    width: 92px;
+    height: 24px;
+    border-radius: 12px;
+    background: root.bg;
+    border-color: root.line;
+    border-width: 1px;
+    HorizontalLayout {
+        alignment: center;
+        cross-axis-alignment: center;
+        spacing: 5px;
+        Rectangle {
+            width: 5px;
+            height: 5px;
+            border-radius: 2.5px;
+            background: root.fg;
+        }
+        Text {
+            text: root.label;
+            font-size: 11.5px;
+            font-weight: 600;
+            color: root.fg;
+            vertical-alignment: center;
+        }
+    }
+}
+
+component StatCard inherits Rectangle {
+    in property <string> icon;
+    in property <string> name;
+    in property <string> value;
+    in property <color> value-color: #34d399;
+    in property <string> sub;
+
+    preferred-width: 0px;
+    min-width: 0px;
+    height: 92px;
+    background: #202329;
+    border-color: #2c3037;
+    border-width: 1px;
+    border-radius: 12px;
+
+    VerticalLayout {
+        padding-top: 13px;
+        padding-bottom: 13px;
+        padding-left: 18px;
+        padding-right: 18px;
+        spacing: 0;
+
+        HorizontalLayout {
+            spacing: 8px;
+            cross-axis-alignment: center;
+            Rectangle {
+                width: 15px;
+                height: 15px;
+                Icon {
+                    sz: 15px;
+                    tint: #8b93a1;
+                    commands: root.icon;
+                }
+            }
+            Text {
+                text: root.name;
+                font-size: 12.5px;
+                font-weight: 600;
+                color: #cbd3dd;
+                vertical-alignment: center;
+            }
+            Rectangle { horizontal-stretch: 1; }
+            Text {
+                text: root.value;
+                font-size: 15px;
+                font-weight: 700;
+                color: root.value-color;
+                vertical-alignment: center;
+            }
+        }
+        Rectangle { vertical-stretch: 1; }
+        Text {
+            text: root.sub;
+            font-size: 12px;
+            color: #8b93a1;
+            min-width: 0px;
+            overflow: elide;
+        }
+    }
+}
+
+component InfoTile inherits Rectangle {
+    in property <string> icon;
+    in property <string> title;
+    in property <string> desc;
+
+    height: 76px;
+    border-radius: 10px;
+    background: #1b1e23;
+    border-color: #2a2f36;
+    border-width: 1px;
+
+    HorizontalLayout {
+        padding: 10px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+        Rectangle {
+            width: 30px;
+            height: 30px;
+            border-radius: 8px;
+            background: #262b33;
+            Icon {
+                x: 7px;
+                y: 7px;
+                sz: 16px;
+                tint: #A3B8FF;
+                commands: root.icon;
+            }
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            spacing: 2px;
+            alignment: center;
+            Text {
+                text: root.title;
+                font-size: 12.5px;
+                font-weight: 600;
+                color: #dfe5ec;
+            }
+            Text {
+                text: root.desc;
+                font-size: 11.5px;
+                color: #8b93a1;
+                wrap: word-wrap;
+            }
+        }
+    }
+}
+
+component Chip inherits Rectangle {
+    in property <string> text;
+    in property <bool> active: false;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: 46px;
+    height: 28px;
+    border-radius: 14px;
+    background: root.active ? #232C55 : #1d2025;
+    border-color: root.active ? #3F5FE1 : #343941;
+    border-width: 1px;
+    opacity: root.enabled ? 1.0 : 0.5;
+
+    Text {
+        x: 0;
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        font-size: 12px;
+        font-weight: root.active ? 600 : 400;
+        color: root.active ? #A3B8FF : #b6bdc8;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// 间隔步进器：− 值 +，步长 5，范围 1–1440
+component Stepper inherits Rectangle {
+    in-out property <int> value: 30;
+    in property <int> step: 5;
+    in property <bool> enabled: true;
+
+    width: 104px;
+    height: 34px;
+    border-radius: 8px;
+    background: #1a1d22;
+    border-color: #30353d;
+    border-width: 1px;
+    opacity: root.enabled ? 1.0 : 0.5;
+
+    HorizontalLayout {
+        Rectangle {
+            width: 30px;
+            Text {
+                x: 0;
+                width: 100%;
+                height: 100%;
+                text: "−";
+                font-size: 15px;
+                color: #8b93a1;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            TouchArea {
+                enabled: root.enabled;
+                mouse-cursor: pointer;
+                clicked => {
+                    root.value = Math.max(1, root.value - root.step);
+                }
+            }
+        }
+        Rectangle {
+            width: 44px;
+            Text {
+                x: 0;
+                width: 100%;
+                height: 100%;
+                text: "" + root.value;
+                font-size: 14px;
+                font-weight: 600;
+                color: #eef1f4;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+        Rectangle {
+            width: 30px;
+            Text {
+                x: 0;
+                width: 100%;
+                height: 100%;
+                text: "+";
+                font-size: 15px;
+                color: #8b93a1;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+            TouchArea {
+                enabled: root.enabled;
+                mouse-cursor: pointer;
+                clicked => {
+                    root.value = Math.min(1440, root.value + root.step);
+                }
+            }
+        }
+    }
+}
+
+// 概览页里的选择层示意（装饰，不可交互）：展示缩略图卡片、右上角 × 和悬停区域浮层
+component MiniCard inherits Rectangle {
+    in property <string> title;
+    in property <bool> active: false;
+    in property <bool> show-zones: false;
+    in property <brush> thumb: #243040;
+
+    height: 100px;
+    border-radius: 8px;
+    background: root.active ? #1B2340 : #23272e;
+    border-color: root.active ? #3F5FE1 : #343a43;
+    border-width: 1px;
+    clip: true;
+
+    Rectangle {
+        x: 7px;
+        y: 6px;
+        width: 12px;
+        height: 12px;
+        border-radius: 3px;
+        background: root.active ? #3F5FE1 : #3d4552;
+    }
+    Text {
+        x: 24px;
+        y: 5px;
+        width: parent.width - 62px;
+        height: 14px;
+        text: root.title;
+        font-size: 9.5px;
+        color: #cfd6df;
+        vertical-alignment: center;
+        overflow: elide;
+    }
+    Rectangle {
+        x: parent.width - 21px;
+        y: 5px;
+        width: 14px;
+        height: 14px;
+        border-radius: 4px;
+        background: root.active ? #4a2b32 : transparent;
+        border-color: root.active ? #b05a60 : transparent;
+        border-width: 1px;
+        Text {
+            x: 0;
+            width: 100%;
+            height: 100%;
+            text: "×";
+            font-size: 10px;
+            color: root.active ? #ffd7d8 : #6f7a89;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    Rectangle {
+        x: 7px;
+        y: 24px;
+        width: parent.width - 14px;
+        height: 68px;
+        border-radius: 5px;
+        background: root.thumb;
+    }
+    if root.show-zones : Rectangle {
+        x: 5px;
+        y: parent.height - 49px;
+        width: parent.width - 10px;
+        height: 44px;
+        background: #0f1319;
+        border-color: #2f3640;
+        border-width: 1px;
+        border-radius: 6px;
+
+        VerticalLayout {
+            padding: 4px;
+            spacing: 3px;
+
+            HorizontalLayout {
+                spacing: 3px;
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 15px;
+                    border-radius: 4px;
+                    background: #1d2c45;
+                    border-color: #3b5a9e;
+                    border-width: 1px;
+                    Text { x: 0; width: 100%; height: 100%; text: "主屏全屏"; font-size: 8px; font-weight: 600; color: #bfdbfe; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 15px;
+                    border-radius: 4px;
+                    background: #202c52;
+                    border-color: #5c73c9;
+                    border-width: 1px;
+                    Text { x: 0; width: 100%; height: 100%; text: "主屏左屏"; font-size: 8px; font-weight: 600; color: #D0DAFF; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 15px;
+                    border-radius: 4px;
+                    background: #3a3020;
+                    border-color: #7a6224;
+                    border-width: 1px;
+                    Text { x: 0; width: 100%; height: 100%; text: "主屏右屏"; font-size: 8px; font-weight: 600; color: #fde68a; horizontal-alignment: center; vertical-alignment: center; }
+                }
+            }
+            HorizontalLayout {
+                spacing: 3px;
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 15px;
+                    border-radius: 4px;
+                    background: #1d2c45;
+                    border-color: #3b5a9e;
+                    border-width: 1px;
+                    Text { x: 0; width: 100%; height: 100%; text: "副屏全屏"; font-size: 8px; font-weight: 600; color: #bfdbfe; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 15px;
+                    border-radius: 4px;
+                    background: #202c52;
+                    border-color: #5c73c9;
+                    border-width: 1px;
+                    Text { x: 0; width: 100%; height: 100%; text: "副屏左屏"; font-size: 8px; font-weight: 600; color: #D0DAFF; horizontal-alignment: center; vertical-alignment: center; }
+                }
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 15px;
+                    border-radius: 4px;
+                    background: #3a3020;
+                    border-color: #7a6224;
+                    border-width: 1px;
+                    Text { x: 0; width: 100%; height: 100%; text: "副屏右屏"; font-size: 8px; font-weight: 600; color: #fde68a; horizontal-alignment: center; vertical-alignment: center; }
+                }
+            }
+        }
+    }
+}
+
+component MiniPicker inherits Rectangle {
+    width: 600px;
+    height: 166px;
+    background: #1c1f24;
+    border-color: #30353d;
+    border-width: 1px;
+    border-radius: 12px;
+
+    VerticalLayout {
+        padding-top: 10px;
+        padding-bottom: 12px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 0;
+
+        HorizontalLayout {
+            height: 14px;
+            spacing: 8px;
+            Text {
+                text: "共 6 个窗口，悬停卡片显示分屏区，点右上角 × 关闭该窗口";
+                font-size: 10px;
+                color: #7d8694;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            Text {
+                text: "1 / 1";
+                font-size: 10px;
+                color: #7d8694;
+                vertical-alignment: center;
+            }
+        }
+        Rectangle { height: 8px; }
+        HorizontalLayout {
+            spacing: 8px;
+            MiniCard {
+                horizontal-stretch: 1;
+                title: "项目文档 · 笔记";
+                thumb: @linear-gradient(165deg, #7dd3fc 0%, #0369a1 34%, #0c2d48 66%, #0a1622 100%);
+            }
+            MiniCard {
+                horizontal-stretch: 1;
+                title: "照片 · 周末出游";
+                active: true;
+                show-zones: true;
+                thumb: @linear-gradient(160deg, #9a3412 0%, #fb923c 38%, #3b1c2a 78%, #1c1016 100%);
+            }
+            MiniCard {
+                horizontal-stretch: 1;
+                title: "音乐播放列表";
+                thumb: @linear-gradient(160deg, #064e3b 0%, #10b981 34%, #1e293b 66%, #0b1220 100%);
+            }
+        }
+        Rectangle { height: 8px; }
+        Text {
+            text: "悬停卡片显示分屏区域 · 点卡片 = 主屏全屏 · 数字键 = 区域 · ←/→ 翻页 · 点右上角 × 关闭窗口";
+            font-size: 9.5px;
+            color: #7d8694;
+            horizontal-alignment: center;
+        }
+    }
+}
+
+// 单个缩略图卡片（壁纸轮播 → 图片预览）
 component Cell inherits Rectangle {
     in property <WallpaperItem> item;
     in property <int> index;
+    in property <bool> enabled: true;
     callback request-thumb(index: int);
     callback activate(index: int);
 
-    background: item.active ? #143c44 : #202226;
+    background: item.active ? #1B2340 : #1a1d22;
     border-width: 1px;
-    border-color: item.active ? #2dd4bf : #34373d;
+    border-color: item.active ? #3F5FE1 : #30353d;
     border-radius: 8px;
     clip: true;
 
@@ -45,12 +702,12 @@ component Cell inherits Rectangle {
     }
 
     VerticalLayout {
-        padding: 5px;
-        spacing: 4px;
+        padding: 4px;
+        spacing: 2px;
 
         Rectangle {
-            height: 100px;
-            background: #17191d;
+            height: 56px;
+            background: #131519;
             border-radius: 5px;
             clip: true;
 
@@ -65,42 +722,210 @@ component Cell inherits Rectangle {
                 visible: !item.loaded;
                 text: "读取中…";
                 color: #6b7280;
-                font-size: 11px;
+                font-size: 10.5px;
                 horizontal-alignment: center;
                 vertical-alignment: center;
             }
         }
 
         Text {
+            height: 18px;
             text: item.name;
-            color: item.active ? #5eead4 : #b6bdc8;
-            font-size: 11px;
+            color: item.active ? #A3B8FF : #9aa3b0;
+            font-size: 10.5px;
+            font-weight: item.active ? 600 : 400;
             horizontal-alignment: center;
+            vertical-alignment: center;
             overflow: elide;
         }
     }
 
     TouchArea {
+        enabled: root.enabled;
         clicked => {
             root.activate(root.index);
         }
     }
 }
 
+// 侧栏导航项
+component NavItem inherits Rectangle {
+    in property <string> label;
+    in property <int> kind: 0;
+    in property <bool> active: false;
+    in property <string> badge: "";
+    callback clicked();
+
+    height: 40px;
+    border-radius: 10px;
+    background: root.active ? #2a2f36 : (ta.has-hover ? #23272e : transparent);
+    animate background { duration: 90ms; easing: ease-out; }
+
+    if root.active : Rectangle {
+        x: 0;
+        y: 10px;
+        width: 3px;
+        height: 20px;
+        border-radius: 2px;
+        background: #3F5FE1;
+    }
+
+    HorizontalLayout {
+        padding-top: 0px;
+        padding-bottom: 0px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 10px;
+        cross-axis-alignment: center;
+
+        if root.kind == 0 : Rectangle {
+            width: 17px;
+            height: 17px;
+            Rectangle { x: 0; y: 0; width: 6px; height: 6px; border-radius: 1.5px; background: root.active ? #A3B8FF : #98a2b0; }
+            Rectangle { x: 9px; y: 0; width: 6px; height: 6px; border-radius: 1.5px; background: root.active ? #A3B8FF : #98a2b0; }
+            Rectangle { x: 0; y: 9px; width: 6px; height: 6px; border-radius: 1.5px; background: root.active ? #A3B8FF : #98a2b0; }
+            Rectangle { x: 9px; y: 9px; width: 6px; height: 6px; border-radius: 1.5px; background: root.active ? #A3B8FF : #98a2b0; }
+        }
+        if root.kind == 1 : IconImage { sz: 17px; tint: root.active ? #A3B8FF : #98a2b0; }
+        if root.kind == 2 : IconSplit { sz: 17px; tint: root.active ? #A3B8FF : #98a2b0; }
+        if root.kind == 3 : IconSliders { sz: 17px; tint: root.active ? #A3B8FF : #98a2b0; }
+        if root.kind == 4 : IconInfo { sz: 17px; tint: root.active ? #A3B8FF : #98a2b0; }
+
+        Text {
+            text: root.label;
+            font-size: 13.5px;
+            font-weight: root.active ? 600 : 500;
+            color: root.active ? #ffffff : #98a2b0;
+            vertical-alignment: center;
+            horizontal-stretch: 1;
+            overflow: elide;
+        }
+        if root.badge != "" : Rectangle {
+            width: 30px;
+            height: 18px;
+            border-radius: 9px;
+            background: root.active ? #343b45 : #2b3038;
+            Text {
+                x: 0;
+                width: 100%;
+                height: 100%;
+                text: root.badge;
+                font-size: 11px;
+                font-weight: 600;
+                color: root.active ? #dfe5ec : #b6bdc8;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+
+    ta := TouchArea {
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// 关于页的小标签
+component AboutTag inherits Rectangle {
+    in property <string> text;
+
+    height: 26px;
+    border-radius: 13px;
+    background: #1a1d22;
+    border-color: #30353d;
+    border-width: 1px;
+    Text {
+        x: 0;
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        font-size: 11.5px;
+        color: #b6bdc8;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+
+component MonitorItem inherits Rectangle {
+    in property <MonitorRow> m;
+
+    height: 52px;
+    border-radius: 10px;
+    background: #1b1e23;
+    border-color: #2a2f36;
+    border-width: 1px;
+
+    HorizontalLayout {
+        padding-top: 10px;
+        padding-bottom: 10px;
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 10px;
+        IconMonitor {
+            sz: 20px;
+            cross-axis-self-alignment: center;
+            tint: root.m.primary ? #A3B8FF : #8b93a1;
+        }
+        VerticalLayout {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            spacing: 1px;
+            alignment: center;
+            Text {
+                text: root.m.label;
+                font-size: 12.5px;
+                font-weight: 600;
+                color: #dfe5ec;
+                overflow: elide;
+            }
+            Text {
+                text: root.m.size + " · " + root.m.scale;
+                font-size: 11.5px;
+                color: #8b93a1;
+                overflow: elide;
+            }
+        }
+        Rectangle {
+            width: 44px;
+            height: 20px;
+            border-radius: 10px;
+            cross-axis-self-alignment: center;
+            background: #1e2540;
+            border-color: #2c3d86;
+            border-width: 1px;
+            Text {
+                x: 0;
+                width: 100%;
+                height: 100%;
+                text: root.m.orientation;
+                font-size: 10.5px;
+                color: #D0DAFF;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 设置主窗口
+// ---------------------------------------------------------------------------
 export component AppWindow inherits Window {
     // 标题同时用于 FindWindow 前置窗口，改名时与 main.rs 的 APP_TITLE 保持一致
     title: "Multipane";
     // 这里不能写死 width/height：Slint 里窗口的 width 本身就是布局约束，
     // 会和 min-width/max-width 冲突（编译期直接报错），而写死宽度会让
     // min == max，window_is_resizable 判为不可调整，最大化按钮也跟着置灰。
-    // 初始 780x800 改由 Rust 侧 set_size 给出。
-    // 下界实测：640x600 时轮播参数行与底部按钮刚好排得下（DPI 120 下验证过），
-    // 再窄「立即切换」就会被裁，所以取这个值。
-    min-width: 640px;
-    min-height: 600px;
+    // 初始 1180x780 改由 Rust 侧 set_size 给出。
+    // 新界面是「208px 侧栏 + 卡片内容区」，下界取 1000x680（再窄卡片里的两列会挤）。
+    min-width: 1000px;
+    min-height: 680px;
     max-width: 10000px;
     max-height: 12000px;
-    background: #1b1d21;
+    background: #17191d;
     default-font-family: "Microsoft YaHei UI";
     default-font-size: 13px;
 
@@ -113,29 +938,52 @@ export component AppWindow inherits Window {
     in-out property <bool> recursive: false;
     in-out property <bool> shuffle-order: false;
     in-out property <bool> paused: false;
-    // 壁纸功能总开关：false = 只保留分屏管理。关闭时所有壁纸入口都停用，
+    // 壁纸功能总开关：false = 只保留分屏管理。关闭时壁纸入口整体压暗，
     // 也不会去恢复/改动当前桌面壁纸（避免顶掉动态壁纸软件）。
     in-out property <bool> wallpaper-enabled: true;
     in-out property <bool> autostart: false;
     in-out property <bool> sync-lock-screen: true;
     in-out property <string> hotkey-text: "Ctrl+Alt+Space";
-    // 非空 = 热键没占住（被别的程序占用 / 系统不允许），界面顶一条红横幅说明情况
-    // 并给出可用的替代组合。空字符串时横幅不占布局空间。
+    // 当前实际生效的热键（改键成功后才更新），概览卡与键帽用
+    in property <string> hotkey-active: "Ctrl+Alt+Space";
+    // 键帽展示用：生效热键按 + 拆开的各段
+    in property <[string]> hotkey-keys;
+    // 非空 = 热键没占住（被别的程序占用 / 系统不允许），状态栏与快捷键卡下方变红
     in-out property <string> hotkey-error: "";
-    in-out property <bool> show-about: false;
+    // 0 概览 / 1 壁纸轮播 / 2 窗口分屏 / 3 常规设置 / 4 关于
+    in-out property <int> current-page: 0;
 
     in property <string> status: "就绪";
     in property <string> monitor-info: "";
+    in property <string> monitor-summary: "";
+    in property <[MonitorRow]> monitors;
     in property <string> count-info: "";
     in property <string> current-name: "尚未应用";
     in property <image> current-thumb;
     in-out property <[WallpaperItem]> items;
-    in property <int> row-count: 0;
 
-    // 自适应网格：按当前宽度决定列数（每格目标 200px），窗口拉宽后自动增列，
-    // 行数随之重算，避免固定 3 列在大窗口下被拉成宽条。
-    private property <int> cols: Math.max(1, Math.floor((root.width - 40px) / 200px));
+    // 自适应网格：内容区宽 = 窗口宽 - 侧栏 208 - 内容左右 48 - 卡片内边距 38，
+    // 每格目标 132px，窗口拉宽自动增列（1180 宽时为 6 列）。
+    private property <int> cols: Math.max(1, Math.floor((root.width - 294px) / 132px));
     private property <int> rows: Math.max(1, Math.ceil(root.items.length * 1.0 / root.cols * 1.0));
+    private property <int> monitor-rows: Math.max(1, Math.ceil(root.monitors.length * 1.0 / 2.0));
+
+    // 概览右上角的状态胶囊（按实际状态取色，不再是写死的「运行正常」）
+    private property <string> health-text: root.hotkey-error != "" ? "热键未生效" : !root.wallpaper-enabled ? "仅分屏模式" : root.paused ? "轮播已暂停" : "运行正常";
+    private property <color> health-fg: root.hotkey-error != "" ? #fca5a5 : !root.wallpaper-enabled ? #b6bdc8 : root.paused ? #fbbf24 : #34d399;
+    private property <color> health-bg: root.hotkey-error != "" ? #33222a : !root.wallpaper-enabled ? #262b32 : root.paused ? #2c2718 : #16281f;
+    private property <color> health-line: root.hotkey-error != "" ? #6a3a44 : !root.wallpaper-enabled ? #3a4049 : root.paused ? #5c4a1e : #1e4a37;
+
+    // 状态栏右侧提示（按页切换）；左侧始终是热键错误或运行状态
+    private property <string> status-tip: root.current-page == 0
+        ? "Multipane v1.2.0"
+        : (root.current-page == 1
+            ? "修改后点右上角「保存设置」生效"
+            : (root.current-page == 2
+                ? "托盘菜单「分屏管理…」是热键被占用时的备用入口"
+                : (root.current-page == 3
+                    ? "配置写入 %AppData%\\Multipane\\config.json"
+                    : "github.com/Ar-yolo/multipane")));
 
     callback pick-folder();
     callback save-config();
@@ -145,332 +993,1426 @@ export component AppWindow inherits Window {
     callback open-folder();
     callback autostart-toggled(bool);
     callback apply-hotkey();
+    callback open-manager();
+    callback refresh-monitors();
+    callback open-config-dir();
+    callback open-url(string);
     callback request-thumb(index: int);
     callback activate(index: int);
+
+    // 切到窗口分屏页时现场枚举显示器（不装全局监听，常驻零开销）
+    changed current-page => {
+        if (root.current-page == 2) {
+            root.refresh-monitors();
+        }
+    }
 
     Rectangle {
         width: 100%;
         height: 100%;
-        background: #1b1d21;
+        background: #17191d;
 
-        VerticalLayout {
-            padding: 20px;
-            spacing: 12px;
-
-            // 顶部标题
-            HorizontalLayout {
-                spacing: 10px;
-                Text {
-                    text: "Multipane";
-                    font-size: 19px;
-                    font-weight: 700;
-                    color: #eef1f4;
-                    vertical-alignment: center;
-                }
-                Text {
-                    text: "v1.1.0";
-                    font-size: 11px;
-                    color: #6b7280;
-                    vertical-alignment: center;
-                }
-                // 壁纸管理总开关：只保留分屏管理时取消勾选，立即生效并落盘。
-                // 放在标题行而不是新开一行：不增加窗口高度（该界面高度由内容 preferred 锁死）。
-                CheckBox {
-                    text: "启用壁纸";
-                    checked <=> root.wallpaper-enabled;
-                    toggled => {
-                        root.wallpaper-toggled(root.wallpaper-enabled);
-                    }
-                }
-                Rectangle { horizontal-stretch: 1; }
-                Text {
-                    text: root.monitor-info;
-                    font-size: 12px;
-                    color: #8b93a1;
-                    vertical-alignment: center;
-                }
-            }
-
-            Rectangle { height: 1px; background: #303339; }
-
-            // 当前壁纸（壁纸功能关闭时整体压暗，仅作状态展示）
-            Rectangle {
-                opacity: root.wallpaper-enabled ? 1.0 : 0.4;
-                background: #202226;
-                border-color: #34373d;
-                border-width: 1px;
-                border-radius: 8px;
-                height: 84px;
-
-                HorizontalLayout {
-                    padding: 8px;
-                    spacing: 12px;
-
-                    Rectangle {
-                        width: 116px;
-                        background: #17191d;
-                        border-radius: 5px;
-                        clip: true;
-                        Image {
-                            source: root.current-thumb;
-                            width: 100%;
-                            height: 100%;
-                            image-fit: cover;
-                        }
-                    }
-
-                    VerticalLayout {
-                        spacing: 4px;
-                        alignment: center;
-                        Text {
-                            text: "当前壁纸";
-                            color: #8b93a1;
-                            font-size: 11px;
-                        }
-                        Text {
-                            text: root.current-name;
-                            color: #eef1f4;
-                            overflow: elide;
-                        }
-                        Text {
-                            text: root.count-info;
-                            color: #8b93a1;
-                            font-size: 11px;
-                        }
-                    }
-                }
-            }
-
-            // 文件夹
-            HorizontalLayout {
-                opacity: root.wallpaper-enabled ? 1.0 : 0.4;
-                spacing: 8px;
-                LineEdit {
-                    text <=> root.folder;
-                    placeholder-text: "选择一个包含图片的文件夹";
-                }
-                Button {
-                    text: "浏览…";
-                    width: 84px;
-                    clicked => {
-                        root.pick-folder();
-                    }
-                }
-            }
-
-            // 轮播参数
-            HorizontalLayout {
-                opacity: root.wallpaper-enabled ? 1.0 : 0.4;
-                spacing: 10px;
-
-                Text {
-                    text: "间隔";
-                    color: #b6bdc8;
-                    vertical-alignment: center;
-                }
-                SpinBox {
-                    value <=> root.interval-minutes;
-                    minimum: 1;
-                    maximum: 1440;
-                    width: 96px;
-                }
-                Text {
-                    text: "分钟";
-                    color: #8b93a1;
-                    font-size: 12px;
-                    vertical-alignment: center;
-                }
-                CheckBox {
-                    text: "随机顺序";
-                    checked <=> root.shuffle-order;
-                }
-                CheckBox {
-                    text: "含子文件夹";
-                    checked <=> root.recursive;
-                }
-                CheckBox {
-                    text: "同步锁屏";
-                    checked <=> root.sync-lock-screen;
-                }
-                Rectangle { horizontal-stretch: 1; }
-                Button {
-                    text: root.paused ? "恢复轮播" : "暂停轮播";
-                    width: 92px;
-                    clicked => {
-                        root.toggle-pause();
-                    }
-                }
-                Button {
-                    text: "立即切换";
-                    width: 92px;
-                    clicked => {
-                        root.next-now();
-                    }
-                }
-            }
-
-            Rectangle { height: 1px; background: #303339; }
-
-            // 缩略图网格（列数随窗口宽度变化，高度吃掉剩余空间）
-            // min-height: 0 让它在窗口变矮时真的能被压缩 —— 否则 ListView 按内容撑住，
-            // 底部的状态栏 / 快捷键行 / 保存按钮会被挤出窗口外（v0.4.6 及以前就是这样，
-            // 用户看不到「保存设置」和「退出」，也看不到热键冲突横幅）。
-            ListView {
-                opacity: root.wallpaper-enabled ? 1.0 : 0.4;
-                vertical-stretch: 1;
-                min-height: 0px;
-                for row in root.rows : HorizontalLayout {
-                    height: 134px;
-                    spacing: 8px;
-
-                    for col in root.cols : Rectangle {
-                        horizontal-stretch: 1;
-                        background: transparent;
-
-                        if row * root.cols + col < root.items.length : Cell {
-                            index: row * root.cols + col;
-                            item: root.items[row * root.cols + col];
-                            request-thumb(idx) => {
-                                root.request-thumb(idx);
-                            }
-                            activate(idx) => {
-                                root.activate(idx);
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 状态栏。热键冲突时这条直接变红并改显示冲突信息 ——
-            // 不另外加一行横幅：窗口高度被内容 preferred 锁死（实测改不动），
-            // 多一行就把底部按钮挤到窗口外面去，等于提示了看不见的地方。
-            Rectangle {
-                background: root.hotkey-error != "" ? #3a1f22 : #202226;
-                border-color: root.hotkey-error != "" ? #7f3b41 : #34373d;
-                border-width: 1px;
-                border-radius: 6px;
-                height: 40px;
-
-                Text {
-                    x: 12px;
-                    width: parent.width - 24px;
-                    text: root.hotkey-error != "" ? root.hotkey-error : root.status;
-                    color: root.hotkey-error != "" ? #fca5a5 : #5eead4;
-                    font-size: 12px;
-                    vertical-alignment: center;
-                    overflow: elide;
-                }
-            }
-
-            // 分屏快捷键：改完点"应用"立即重新注册，不用重启
-            HorizontalLayout {
-                height: 30px;
-                spacing: 8px;
-                Text {
-                    text: "分屏快捷键";
-                    color: #8b93a1;
-                    font-size: 12px;
-                    width: 84px;
-                    vertical-alignment: center;
-                }
-                LineEdit {
-                    horizontal-stretch: 1;
-                    text <=> root.hotkey-text;
-                }
-                Button {
-                    text: "应用";
-                    width: 64px;
-                    clicked => {
-                        root.apply-hotkey();
-                    }
-                }
-                Text {
-                    text: "如 Ctrl+Alt+Space";
-                    color: #6b7280;
-                    font-size: 11px;
-                    width: 116px;
-                    vertical-alignment: center;
-                }
-            }
-
-            // 底部操作
-            HorizontalLayout {
-                spacing: 8px;
-                CheckBox {
-                    text: "开机自启";
-                    checked <=> root.autostart;
-                    toggled => {
-                        root.autostart-toggled(root.autostart);
-                    }
-                }
-                Rectangle { horizontal-stretch: 1; }
-                Button {
-                    text: "打开文件夹";
-                    width: 100px;
-                    clicked => {
-                        root.open-folder();
-                    }
-                }
-                Button {
-                    text: "关于";
-                    width: 64px;
-                    clicked => {
-                        root.show-about = true;
-                    }
-                }
-                Button {
-                    text: "保存设置";
-                    width: 96px;
-                    clicked => {
-                        root.save-config();
-                    }
-                }
-                // 这里刻意**没有**「退出」按钮：它原来紧挨「保存设置」，宽 72px，
-                // 误触一下就把托盘常驻一起关掉，代价和按钮的视觉分量完全不成正比。
-                // 退出统一走托盘菜单（那里点歪了也只是关掉菜单）。
-            }
-        }
-
-        // 关于面板：放在主窗口内做遮罩，避免第二个窗口被主窗口压住
-        if (root.show-about) : Rectangle {
+        HorizontalLayout {
             width: 100%;
             height: 100%;
-            background: #000000a8;
+            spacing: 0px;
 
-            card := Rectangle {
-                width: 300px;
-                height: 252px;
-                x: (parent.width - self.width) / 2;
-                y: (parent.height - self.height) / 2;
-                background: #232629;
-                border-color: #3a3e45;
-                border-width: 1px;
-                border-radius: 10px;
+            // ======================= 侧栏 =======================
+            side := Rectangle {
+                width: 208px;
+                background: #1b1d21;
+
+                Rectangle {
+                    x: parent.width - 1px;
+                    y: 0;
+                    width: 1px;
+                    height: 100%;
+                    background: #262a30;
+                }
 
                 VerticalLayout {
-                    padding: 16px;
-                    spacing: 8px;
-                    alignment: center;
+                    padding-top: 20px;
+                    padding-bottom: 14px;
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 0px;
 
-                    Text {
-                        text: "Multipane v1.1.0";
-                        color: #eef1f4;
-                        font-size: 15px;
-                        font-weight: 600;
-                        horizontal-alignment: center;
+                    // 品牌区（设计稿：logo 与状态行水平居中）
+                    VerticalLayout {
+                        cross-axis-alignment: center;
+                        spacing: 8px;
+
+                        Rectangle {
+                            width: 56px;
+                            height: 56px;
+                            border-radius: 16px;
+                            background: @linear-gradient(145deg, #6C89FF 0%, #3F5FE1 100%);
+                            Rectangle { x: 12px; y: 13px; width: 13px; height: 30px; border-radius: 3px; background: #ffffff; opacity: 0.95; }
+                            Rectangle { x: 31px; y: 13px; width: 13px; height: 30px; border-radius: 3px; background: #ffffff; opacity: 0.55; }
+                        }
+                        HorizontalLayout {
+                            alignment: center;
+                            cross-axis-alignment: center;
+                            spacing: 6px;
+                            Rectangle {
+                                width: 7px;
+                                height: 7px;
+                                border-radius: 3.5px;
+                                background: !root.wallpaper-enabled ? #6b7280 : (root.paused ? #f59e0b : #34d399);
+                            }
+                            Text {
+                                text: !root.wallpaper-enabled
+                                    ? "壁纸功能已关闭"
+                                    : (root.paused
+                                        ? "轮播已暂停 · 每 " + root.interval-minutes + " 分钟"
+                                        : "壁纸轮播中 · 每 " + root.interval-minutes + " 分钟");
+                                font-size: 12px;
+                                color: #9aa3b0;
+                                vertical-alignment: center;
+                            }
+                        }
                     }
-                    Text {
-                        text: "多屏管理 · 壁纸同步与窗口分屏";
-                        color: #8b93a1;
-                        font-size: 12px;
-                        horizontal-alignment: center;
+
+                    Rectangle { height: 22px; }
+
+                    // 导航
+                    VerticalLayout {
+                        spacing: 4px;
+
+                        NavItem {
+                            label: "概览";
+                            kind: 0;
+                            active: root.current-page == 0;
+                            clicked => { root.current-page = 0; }
+                        }
+                        NavItem {
+                            label: "壁纸轮播";
+                            kind: 1;
+                            active: root.current-page == 1;
+                            badge: "" + root.items.length;
+                            clicked => { root.current-page = 1; }
+                        }
+                        NavItem {
+                            label: "窗口分屏";
+                            kind: 2;
+                            active: root.current-page == 2;
+                            clicked => {
+                                root.current-page = 2;
+                                root.refresh-monitors();
+                            }
+                        }
+                        NavItem {
+                            label: "常规设置";
+                            kind: 3;
+                            active: root.current-page == 3;
+                            clicked => { root.current-page = 3; }
+                        }
+                        NavItem {
+                            label: "关于";
+                            kind: 4;
+                            active: root.current-page == 4;
+                            clicked => { root.current-page = 4; }
+                        }
                     }
-                    AboutSlint { }
-                    Button {
-                        text: "关闭";
-                        width: 88px;
-                        clicked => {
-                            root.show-about = false;
+
+                    // 把底部开关卡片压到底
+                    Rectangle { vertical-stretch: 1; min-height: 12px; }
+
+                    Rectangle {
+                        background: #16181b;
+                        border-color: #282c32;
+                        border-width: 1px;
+                        border-radius: 12px;
+
+                        VerticalLayout {
+                            padding-top: 6px;
+                            padding-bottom: 6px;
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 0px;
+
+                            HorizontalLayout {
+                                height: 40px;
+                                spacing: 8px;
+                                Rectangle {
+                                    width: 16px;
+                                    height: 16px;
+                                    cross-axis-self-alignment: center;
+                                    IconImage {
+                                        sz: 15px;
+                                        tint: #8b93a1;
+                                    }
+                                }
+                                Text {
+                                    text: "启用壁纸";
+                                    font-size: 12.5px;
+                                    color: #dbe1e8;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                Switch {
+                                    checked: root.wallpaper-enabled;
+                                    cross-axis-self-alignment: center;
+                                    toggled(v) => {
+                                        root.wallpaper-enabled = v;
+                                        root.wallpaper-toggled(v);
+                                    }
+                                }
+                            }
+                            HorizontalLayout {
+                                height: 40px;
+                                spacing: 8px;
+                                Rectangle {
+                                    width: 16px;
+                                    height: 16px;
+                                    cross-axis-self-alignment: center;
+                                    IconPauseCircle {
+                                        sz: 15px;
+                                        tint: #8b93a1;
+                                    }
+                                }
+                                Text {
+                                    text: "自动轮播";
+                                    font-size: 12.5px;
+                                    color: #dbe1e8;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 1;
+                                }
+                                Switch {
+                                    checked: !root.paused;
+                                    enabled: root.wallpaper-enabled;
+                                    cross-axis-self-alignment: center;
+                                    toggled(v) => {
+                                        root.toggle-pause();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ======================= 主内容区 =======================
+            Rectangle {
+                horizontal-stretch: 1;
+                background: #17191d;
+
+                VerticalLayout {
+                    width: 100%;
+                    height: 100%;
+                    padding-top: 18px;
+                    padding-bottom: 14px;
+                    padding-left: 24px;
+                    padding-right: 24px;
+                    spacing: 12px;
+
+                    // 页头：标题 + 副标题 + 本页主动作
+                    HorizontalLayout {
+                        height: 40px;
+                        spacing: 8px;
+
+                        if (root.current-page == 0) : PageTitle {
+                            title: "概览";
+                            sub: "壁纸与分屏的当前状态，一眼看完";
+                        }
+                        if (root.current-page == 1) : PageTitle {
+                            title: "壁纸轮播";
+                            sub: "选择图片文件夹、调整轮播节奏；关闭左下角「启用壁纸」可整体停用壁纸功能";
+                        }
+                        if (root.current-page == 2) : PageTitle {
+                            title: "窗口分屏";
+                            sub: "全局快捷键与选择层动作说明";
+                        }
+                        if (root.current-page == 3) : PageTitle {
+                            title: "常规设置";
+                            sub: "启动、托盘与配置数据";
+                        }
+                        if (root.current-page == 4) : PageTitle {
+                            title: "关于";
+                            sub: "版本、许可与项目信息";
+                        }
+
+                        Rectangle { horizontal-stretch: 1; }
+
+                        if (root.current-page == 0) : PingPill {
+                            cross-axis-self-alignment: center;
+                            label: root.health-text;
+                            fg: root.health-fg;
+                            bg: root.health-bg;
+                            line: root.health-line;
+                        }
+                        if (root.current-page == 1) : HorizontalLayout {
+                            cross-axis-self-alignment: center;
+                            spacing: 8px;
+                            Btn {
+                                text: "打开文件夹";
+                                icon: "M3 7 C3 5.9 3.9 5 5 5 L9 5 L11 7 L19 7 C20.1 7 21 7.9 21 9 L21 17 C21 18.1 20.1 19 19 19 L5 19 C3.9 19 3 18.1 3 17 Z";
+                                ghost: true;
+                                width: 112px;
+                                enabled: root.wallpaper-enabled;
+                                clicked => { root.open-folder(); }
+                            }
+                            Btn {
+                                text: "保存设置";
+                                primary: true;
+                                width: 88px;
+                                clicked => { root.save-config(); }
+                            }
+                        }
+                        if (root.current-page == 2) : Btn {
+                            text: "打开分屏管理";
+                            primary: true;
+                            width: 112px;
+                            cross-axis-self-alignment: center;
+                            clicked => { root.open-manager(); }
+                        }
+                        if (root.current-page == 3) : Btn {
+                            text: "保存设置";
+                            primary: true;
+                            width: 88px;
+                            cross-axis-self-alignment: center;
+                            clicked => { root.save-config(); }
+                        }
+                    }
+
+                    // ------------------------- ① 概览 -------------------------
+                    if (root.current-page == 0) : VerticalLayout {
+                        vertical-stretch: 1;
+                        min-height: 0px;
+                        spacing: 12px;
+
+                        HorizontalLayout {
+                            height: 92px;
+                            spacing: 12px;
+                            StatCard {
+                                preferred-width: 0px;
+                                horizontal-stretch: 1;
+                                icon: "M5 4 L19 4 C20.1 4 21 4.9 21 6 L21 18 C21 19.1 20.1 20 19 20 L5 20 C3.9 20 3 19.1 3 18 L3 6 C3 4.9 3.9 4 5 4 Z M4 16.5 L9 11.5 L13 15.5 L16 12.5 L20 16.5";
+                                name: "壁纸轮播";
+                                value: !root.wallpaper-enabled ? "已关闭" : (root.paused ? "已暂停" : "正在轮播");
+                                value-color: !root.wallpaper-enabled ? #8b93a1 : (root.paused ? #fbbf24 : #34d399);
+                                sub: root.wallpaper-enabled
+                                    ? "每 " + root.interval-minutes + " 分钟 · " + (root.shuffle-order ? "随机顺序" : "按文件名") + " · " + (root.recursive ? "含子文件夹" : "仅当前文件夹") + " · " + (root.sync-lock-screen ? "同步锁屏" : "不同步锁屏")
+                                    : "壁纸功能已关闭，不会改动当前壁纸";
+                            }
+                            StatCard {
+                                preferred-width: 0px;
+                                horizontal-stretch: 1;
+                                icon: "M5 4 L19 4 C20.1 4 21 4.9 21 6 L21 18 C21 19.1 20.1 20 19 20 L5 20 C3.9 20 3 19.1 3 18 L3 6 C3 4.9 3.9 4 5 4 Z M12 4 L12 20";
+                                name: "分屏热键";
+                                value: root.hotkey-active;
+                                value-color: #A3B8FF;
+                                sub: root.monitor-summary;
+                            }
+                        }
+
+                        // 当前壁纸（壁纸功能关闭时按钮禁用，卡片仍保持可读）
+                        Rectangle {
+                            height: 128px;
+                            background: #202329;
+                            border-color: #2c3037;
+                            border-width: 1px;
+                            border-radius: 12px;
+
+                            HorizontalLayout {
+                                padding-top: 13px;
+                                padding-bottom: 13px;
+                                padding-left: 18px;
+                                padding-right: 18px;
+                                spacing: 16px;
+
+                                Rectangle {
+                                    width: 168px;
+                                    height: 96px;
+                                    border-radius: 8px;
+                                    cross-axis-self-alignment: center;
+                                    border-color: #343a43;
+                                    border-width: 1px;
+                                    background: #17191d;
+                                    clip: true;
+                                    Image {
+                                        source: root.current-thumb;
+                                        width: 100%;
+                                        height: 100%;
+                                        image-fit: cover;
+                                    }
+                                }
+                                VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    min-width: 0px;
+                                    spacing: 3px;
+                                    alignment: center;
+                                    Text {
+                                        text: "当前壁纸";
+                                        font-size: 11px;
+                                        color: #8b93a1;
+                                    }
+                                    Text {
+                                        text: root.current-name;
+                                        font-size: 15px;
+                                        font-weight: 600;
+                                        color: #eef1f4;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: root.count-info;
+                                        font-size: 12px;
+                                        color: #8b93a1;
+                                        overflow: elide;
+                                    }
+                                }
+                                VerticalLayout {
+                                    alignment: center;
+                                    cross-axis-self-alignment: center;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Btn {
+                                            text: "立即切换";
+                                            width: 80px;
+                                            enabled: root.wallpaper-enabled;
+                                            clicked => { root.next-now(); }
+                                        }
+                                        Btn {
+                                            text: root.paused ? "恢复轮播" : "暂停轮播";
+                                            width: 88px;
+                                            enabled: root.wallpaper-enabled;
+                                            clicked => { root.toggle-pause(); }
+                                        }
+                                        Btn {
+                                            text: "⋯";
+                                            width: 34px;
+                                            enabled: root.wallpaper-enabled;
+                                            clicked => { root.open-folder(); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 窗口选择层预览（装饰示意；真实选择层由热键 / 按钮唤起）
+                        Rectangle {
+                            vertical-stretch: 1;
+                            min-height: 0px;
+                            background: #202329;
+                            border-color: #2c3037;
+                            border-width: 1px;
+                            border-radius: 12px;
+
+                            VerticalLayout {
+                                padding-top: 14px;
+                                padding-bottom: 14px;
+                                padding-left: 18px;
+                                padding-right: 18px;
+                                spacing: 0;
+
+                                HorizontalLayout {
+                                    spacing: 12px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        spacing: 3px;
+                                        CardTitle {
+                                            text: "窗口选择层";
+                                            icon: "M5 4 L19 4 C20.1 4 21 4.9 21 6 L21 18 C21 19.1 20.1 20 19 20 L5 20 C3.9 20 3 19.1 3 18 L3 6 C3 4.9 3.9 4 5 4 Z M12 4 L12 20";
+                                        }
+                                        Text {
+                                            text: "按热键唤起，正在运行的窗口以缩略图卡片列出；悬停显示分屏区域，点卡片本体 = 主屏全屏，点右上角 × 关闭窗口";
+                                            font-size: 12px;
+                                            color: #8b93a1;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    Rectangle { width: 1px; }
+                                    Btn {
+                                        text: "打开分屏管理";
+                                        primary: true;
+                                        width: 112px;
+                                        clicked => { root.open-manager(); }
+                                    }
+                                }
+
+                                Rectangle { height: 12px; }
+                                Rectangle {
+                                    vertical-stretch: 1;
+                                    min-height: 0px;
+                                    background: #14161a;
+                                    border-color: #262b32;
+                                    border-width: 1px;
+                                    border-radius: 10px;
+                                    clip: true;
+
+                                    VerticalLayout {
+                                        alignment: center;
+                                        padding-top: 8px;
+                                        padding-bottom: 8px;
+                                        padding-left: 14px;
+                                        padding-right: 14px;
+                                        HorizontalLayout {
+                                            alignment: center;
+                                            MiniPicker { }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ------------------------- ② 壁纸轮播 -------------------------
+                    if (root.current-page == 1) : Rectangle {
+                        vertical-stretch: 1;
+                        horizontal-stretch: 1;
+                        min-height: 0px;
+                        background: transparent;
+
+                        VerticalLayout {
+                            spacing: 12px;
+
+                            // 当前壁纸
+                            Rectangle {
+                                height: 122px;
+                                background: #202329;
+                                border-color: #2c3037;
+                                border-width: 1px;
+                                border-radius: 12px;
+
+                                HorizontalLayout {
+                                    padding-top: 13px;
+                                    padding-bottom: 13px;
+                                    padding-left: 18px;
+                                    padding-right: 18px;
+                                    spacing: 16px;
+
+                                    Rectangle {
+                                        width: 160px;
+                                        height: 92px;
+                                        border-radius: 8px;
+                                        cross-axis-self-alignment: center;
+                                        border-color: #343a43;
+                                        border-width: 1px;
+                                        background: #17191d;
+                                        clip: true;
+                                        Image {
+                                            source: root.current-thumb;
+                                            width: 100%;
+                                            height: 100%;
+                                            image-fit: cover;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        spacing: 3px;
+                                        alignment: center;
+                                        Text { text: "当前壁纸"; font-size: 11px; color: #8b93a1; }
+                                        Text {
+                                            text: root.current-name;
+                                            font-size: 15px;
+                                            font-weight: 600;
+                                            color: #eef1f4;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: root.count-info;
+                                            font-size: 12px;
+                                            color: #8b93a1;
+                                            overflow: elide;
+                                        }
+                                    }
+                                    VerticalLayout {
+                                        alignment: center;
+                                        cross-axis-self-alignment: center;
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Btn {
+                                                text: "立即切换";
+                                                width: 80px;
+                                                enabled: root.wallpaper-enabled;
+                                                clicked => { root.next-now(); }
+                                            }
+                                            Btn {
+                                                text: root.paused ? "恢复轮播" : "暂停轮播";
+                                                width: 88px;
+                                                enabled: root.wallpaper-enabled;
+                                                clicked => { root.toggle-pause(); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 壁纸来源
+                            Rectangle {
+                                height: 156px;
+                                background: #202329;
+                                border-color: #2c3037;
+                                border-width: 1px;
+                                border-radius: 12px;
+
+                                VerticalLayout {
+                                    padding-top: 14px;
+                                    padding-bottom: 14px;
+                                    padding-left: 18px;
+                                    padding-right: 18px;
+                                    spacing: 0;
+
+                                    CardTitle {
+                                        text: "壁纸来源";
+                                        icon: "M3 7 C3 5.9 3.9 5 5 5 L9 5 L11 7 L19 7 C20.1 7 21 7.9 21 9 L21 17 C21 18.1 20.1 19 19 19 L5 19 C3.9 19 3 18.1 3 17 Z";
+                                    }
+                                    Rectangle { height: 10px; }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: "文件夹";
+                                            width: 64px;
+                                            font-size: 12px;
+                                            color: #8b93a1;
+                                            vertical-alignment: center;
+                                        }
+                                        LineEdit {
+                                            horizontal-stretch: 1;
+                                            height: 34px;
+                                            text <=> root.folder;
+                                            enabled: root.wallpaper-enabled;
+                                            placeholder-text: "选择一个包含图片的文件夹";
+                                        }
+                                        Btn {
+                                            text: "浏览…";
+                                            width: 74px;
+                                            height: 34px;
+                                            enabled: root.wallpaper-enabled;
+                                            clicked => { root.pick-folder(); }
+                                        }
+                                    }
+                                    Rectangle { height: 12px; }
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        Rectangle {
+                                            preferred-width: 0px;
+                                            horizontal-stretch: 1;
+                                            height: 52px;
+                                            border-radius: 10px;
+                                            background: #1b1e23;
+                                            border-color: #2a2f36;
+                                            border-width: 1px;
+                                            HorizontalLayout {
+                                                cross-axis-alignment: center;
+                                                padding-top: 9px;
+                                                padding-bottom: 9px;
+                                                padding-left: 12px;
+                                                padding-right: 12px;
+                                                spacing: 10px;
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
+                                                    spacing: 1px;
+                                                    alignment: center;
+                                                    Text { text: "含子文件夹"; font-size: 12.5px; font-weight: 500; color: #dfe5ec; }
+                                                    Text { text: "递归扫描下级目录"; font-size: 11px; color: #7d8694; overflow: elide; }
+                                                }
+                                                Switch {
+                                                    checked: root.recursive;
+                                                    enabled: root.wallpaper-enabled;
+                                                    toggled(v) => { root.recursive = v; }
+                                                }
+                                            }
+                                        }
+                                        Rectangle {
+                                            preferred-width: 0px;
+                                            horizontal-stretch: 1;
+                                            height: 52px;
+                                            border-radius: 10px;
+                                            background: #1b1e23;
+                                            border-color: #2a2f36;
+                                            border-width: 1px;
+                                            HorizontalLayout {
+                                                cross-axis-alignment: center;
+                                                padding-top: 9px;
+                                                padding-bottom: 9px;
+                                                padding-left: 12px;
+                                                padding-right: 12px;
+                                                spacing: 10px;
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
+                                                    spacing: 1px;
+                                                    alignment: center;
+                                                    Text { text: "随机顺序"; font-size: 12.5px; font-weight: 500; color: #dfe5ec; }
+                                                    Text { text: "跳过上一张，避免连续重复"; font-size: 11px; color: #7d8694; overflow: elide; }
+                                                }
+                                                Switch {
+                                                    checked: root.shuffle-order;
+                                                    enabled: root.wallpaper-enabled;
+                                                    toggled(v) => { root.shuffle-order = v; }
+                                                }
+                                            }
+                                        }
+                                        Rectangle {
+                                            preferred-width: 0px;
+                                            horizontal-stretch: 1;
+                                            height: 52px;
+                                            border-radius: 10px;
+                                            background: #1b1e23;
+                                            border-color: #2a2f36;
+                                            border-width: 1px;
+                                            HorizontalLayout {
+                                                cross-axis-alignment: center;
+                                                padding-top: 9px;
+                                                padding-bottom: 9px;
+                                                padding-left: 12px;
+                                                padding-right: 12px;
+                                                spacing: 10px;
+                                                VerticalLayout {
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
+                                                    spacing: 1px;
+                                                    alignment: center;
+                                                    Text { text: "同步锁屏"; font-size: 12.5px; font-weight: 500; color: #dfe5ec; }
+                                                    Text { text: "换壁纸时一并设为锁屏图"; font-size: 11px; color: #7d8694; overflow: elide; }
+                                                }
+                                                Switch {
+                                                    checked: root.sync-lock-screen;
+                                                    enabled: root.wallpaper-enabled;
+                                                    toggled(v) => { root.sync-lock-screen = v; }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 轮播节奏
+                            Rectangle {
+                                height: 92px;
+                                background: #202329;
+                                border-color: #2c3037;
+                                border-width: 1px;
+                                border-radius: 12px;
+
+                                VerticalLayout {
+                                    padding-top: 14px;
+                                    padding-bottom: 14px;
+                                    padding-left: 18px;
+                                    padding-right: 18px;
+                                    spacing: 0;
+
+                                    CardTitle {
+                                        text: "轮播节奏";
+                                        icon: "M12 3 C16.97 3 21 7.03 21 12 C21 16.97 16.97 21 12 21 C7.03 21 3 16.97 3 12 C3 7.03 7.03 3 12 3 Z M12 7.5 L12 12 L15 13.8";
+                                    }
+                                    Rectangle { height: 10px; }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        cross-axis-alignment: center;
+                                        Text {
+                                            text: "间隔";
+                                            width: 64px;
+                                            font-size: 12px;
+                                            color: #8b93a1;
+                                            vertical-alignment: center;
+                                        }
+                                        Stepper {
+                                            value <=> root.interval-minutes;
+                                            enabled: root.wallpaper-enabled;
+                                        }
+                                        Text {
+                                            text: "分钟";
+                                            font-size: 12px;
+                                            color: #8b93a1;
+                                            vertical-alignment: center;
+                                        }
+                                        Rectangle { width: 4px; }
+                                        Chip { text: "5"; active: root.interval-minutes == 5; enabled: root.wallpaper-enabled; clicked => { root.interval-minutes = 5; } }
+                                        Chip { text: "15"; active: root.interval-minutes == 15; enabled: root.wallpaper-enabled; clicked => { root.interval-minutes = 15; } }
+                                        Chip { text: "30"; active: root.interval-minutes == 30; enabled: root.wallpaper-enabled; clicked => { root.interval-minutes = 30; } }
+                                        Chip { text: "60"; active: root.interval-minutes == 60; enabled: root.wallpaper-enabled; clicked => { root.interval-minutes = 60; } }
+                                        Chip { text: "120"; active: root.interval-minutes == 120; enabled: root.wallpaper-enabled; clicked => { root.interval-minutes = 120; } }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        Text {
+                                            text: "1–1440 分钟 · 保存设置后生效";
+                                            font-size: 12px;
+                                            color: #8b93a1;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 图片预览
+                            Rectangle {
+                                vertical-stretch: 1;
+                                min-height: 0px;
+                                background: #202329;
+                                border-color: #2c3037;
+                                border-width: 1px;
+                                border-radius: 12px;
+
+                                VerticalLayout {
+                                    padding-top: 14px;
+                                    padding-bottom: 14px;
+                                    padding-left: 18px;
+                                    padding-right: 18px;
+                                    spacing: 0;
+
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        CardTitle {
+                                            text: "图片预览";
+                                            icon: "M5 4 L19 4 C20.1 4 21 4.9 21 6 L21 18 C21 19.1 20.1 20 19 20 L5 20 C3.9 20 3 19.1 3 18 L3 6 C3 4.9 3.9 4 5 4 Z M7 9.5 C7 8.7 7.7 8 8.5 8 C9.3 8 10 8.7 10 9.5 C10 10.3 9.3 11 8.5 11 C7.7 11 7 10.3 7 9.5 Z M4 16.5 L9 11.5 L13 15.5 L16 12.5 L20 16.5";
+                                        }
+                                        Rectangle { horizontal-stretch: 1; }
+                                        Text {
+                                            text: "共 " + root.items.length + " 张 · 点击缩略图立即切换";
+                                            font-size: 12px;
+                                            color: #8b93a1;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                    Rectangle { height: 12px; }
+                                    ListView {
+                                        vertical-stretch: 1;
+                                        min-height: 0px;
+                                        for row in root.rows : HorizontalLayout {
+                                            height: 86px;
+                                            spacing: 9px;
+                                            for col in root.cols : Rectangle {
+                                                horizontal-stretch: 1;
+                                                background: transparent;
+                                                if row * root.cols + col < root.items.length : Cell {
+                                                    index: row * root.cols + col;
+                                                    item: root.items[row * root.cols + col];
+                                                    enabled: root.wallpaper-enabled;
+                                                    request-thumb(idx) => {
+                                                        root.request-thumb(idx);
+                                                    }
+                                                    activate(idx) => {
+                                                        root.activate(idx);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ------------------------- ③ 窗口分屏 -------------------------
+                    if (root.current-page == 2) : VerticalLayout {
+                        vertical-stretch: 1;
+                        min-height: 0px;
+                        spacing: 12px;
+
+                        // 全局快捷键（本版仍用输入框编辑，不做按键录制）
+                        Rectangle {
+                            height: 138px;
+                            background: #202329;
+                            border-color: #2c3037;
+                            border-width: 1px;
+                            border-radius: 12px;
+
+                            VerticalLayout {
+                                padding-top: 14px;
+                                padding-bottom: 14px;
+                                padding-left: 18px;
+                                padding-right: 18px;
+                                spacing: 0;
+
+                                CardTitle {
+                                    text: "全局快捷键";
+                                    icon: "M4.5 6 L19.5 6 C20.3 6 21 6.7 21 7.5 L21 16.5 C21 17.3 20.3 18 19.5 18 L4.5 18 C3.7 18 3 17.3 3 16.5 L3 7.5 C3 6.7 3.7 6 4.5 6 Z M6 10 L6.01 10 M10 10 L10.01 10 M14 10 L14.01 10 M18 10 L18.01 10 M7 14 L17 14";
+                                }
+                                Rectangle { height: 3px; }
+                                Text {
+                                    text: "在任意窗口按下即可唤起选择层；改完点「应用」立即生效，无需重启";
+                                    font-size: 12px;
+                                    color: #8b93a1;
+                                }
+                                Rectangle { height: 10px; }
+                                HorizontalLayout {
+                                    height: 38px;
+                                    spacing: 4px;
+                                    cross-axis-alignment: center;
+                                    for k in root.hotkey-keys : Keycap {
+                                        text: k;
+                                    }
+                                    Rectangle { width: 10px; }
+                                    LineEdit {
+                                        horizontal-stretch: 1;
+                                        height: 34px;
+                                        text <=> root.hotkey-text;
+                                    }
+                                    Btn {
+                                        text: "应用";
+                                        width: 64px;
+                                        height: 34px;
+                                        clicked => { root.apply-hotkey(); }
+                                    }
+                                }
+                                Rectangle { height: 10px; }
+                                HorizontalLayout {
+                                    spacing: 6px;
+                                    cross-axis-alignment: center;
+                                    Rectangle {
+                                        width: 15px;
+                                        height: 15px;
+                                        IconCheck {
+                                            sz: 14px;
+                                            tint: root.hotkey-error != "" ? #fca5a5 : #A3B8FF;
+                                        }
+                                    }
+                                    Text {
+                                        text: root.hotkey-error != ""
+                                            ? root.hotkey-error
+                                            : "组合被其他程序占用时，此处会变红并给出一个可用的替代组合，旧热键保持有效";
+                                        font-size: 12px;
+                                        color: root.hotkey-error != "" ? #fca5a5 : #7d8694;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 1;
+                                        overflow: elide;
+                                    }
+                                }
+                            }
+                        }
+
+                        // 选择层能做什么
+                        Rectangle {
+                            height: 236px;
+                            background: #202329;
+                            border-color: #2c3037;
+                            border-width: 1px;
+                            border-radius: 12px;
+
+                            VerticalLayout {
+                                padding-top: 14px;
+                                padding-bottom: 14px;
+                                padding-left: 18px;
+                                padding-right: 18px;
+                                spacing: 0;
+
+                                CardTitle {
+                                    text: "选择层能做什么";
+                                    icon: "M6 4 L18 4 C19.7 4 21 5.3 21 7 L21 17 C21 18.7 19.7 20 18 20 L6 20 C4.3 20 3 18.7 3 17 L3 7 C3 5.3 4.3 4 6 4 Z M3 9 L21 9 M9 21 L9 9";
+                                }
+                                Rectangle { height: 3px; }
+                                Text {
+                                    text: "悬停卡片点区域按钮，或直接用键盘；摆完自动把目标窗口叫到最前面";
+                                    font-size: 12px;
+                                    color: #8b93a1;
+                                }
+                                Rectangle { height: 10px; }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    InfoTile {
+                                        preferred-width: 0px;
+                                        horizontal-stretch: 1;
+                                        icon: "M4 5 L20 5 L20 11 L4 11 Z M4 13 L11 13 L11 19 L4 19 Z M13 13 L20 13 L20 19 L13 19 Z";
+                                        title: "悬停卡片 → 区域按钮";
+                                        desc: "卡片底部浮出每屏三个按钮：全屏 + 两半，方向按屏自适应";
+                                    }
+                                    InfoTile {
+                                        preferred-width: 0px;
+                                        horizontal-stretch: 1;
+                                        icon: "M5 4 L19 4 C20.1 4 21 4.9 21 6 L21 18 C21 19.1 20.1 20 19 20 L5 20 C3.9 20 3 19.1 3 18 L3 6 C3 4.9 3.9 4 5 4 Z M9 4 L9 20 M3 12 L9 12";
+                                        title: "点卡片本体 → 主屏全屏";
+                                        desc: "不用先切前台，点一下直接最大化到主屏；数字键 1–6 也可选区域";
+                                    }
+                                }
+                                Rectangle { height: 10px; }
+                                HorizontalLayout {
+                                    spacing: 10px;
+                                    InfoTile {
+                                        preferred-width: 0px;
+                                        horizontal-stretch: 1;
+                                        icon: "M6 6 L18 18 M18 6 L6 18";
+                                        title: "点右上角 × → 关闭窗口";
+                                        desc: "只向该窗口发关闭请求：浏览器关整个窗口，多窗口程序只关这张；提权窗口弹一次 UAC";
+                                    }
+                                    InfoTile {
+                                        preferred-width: 0px;
+                                        horizontal-stretch: 1;
+                                        icon: "M4.5 6 L19.5 6 C20.3 6 21 6.7 21 7.5 L21 16.5 C21 17.3 20.3 18 19.5 18 L4.5 18 C3.7 18 3 17.3 3 16.5 L3 7.5 C3 6.7 3.7 6 4.5 6 Z M6 10 L6.01 10 M10 10 L10.01 10 M14 10 L14.01 10 M18 10 L18.01 10 M7 14 L17 14";
+                                        title: "键盘操作";
+                                        desc: "←/→ 或 PageUp / PageDown 翻页 · Esc 或再按热键收起";
+                                    }
+                                }
+                            }
+                        }
+
+                        // 显示器：行数据由 Rust 侧 display::enumerate() 现场枚举
+                        Rectangle {
+                            height: 126px + (root.monitor-rows - 1) * 62px;
+                            background: #202329;
+                            border-color: #2c3037;
+                            border-width: 1px;
+                            border-radius: 12px;
+
+                            VerticalLayout {
+                                padding-top: 14px;
+                                padding-bottom: 14px;
+                                padding-left: 18px;
+                                padding-right: 18px;
+                                spacing: 0;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    CardTitle {
+                                        text: "显示器";
+                                        icon: "M4.5 4 L19.5 4 C20.6 4 21.5 4.9 21.5 6 L21.5 15 C21.5 16.1 20.6 17 19.5 17 L4.5 17 C3.4 17 2.5 16.1 2.5 15 L2.5 6 C2.5 4.9 3.4 4 4.5 4 Z M8 20 L16 20 M12 17 L12 20";
+                                    }
+                                    Rectangle { horizontal-stretch: 1; }
+                                    Text {
+                                        text: root.monitor-info;
+                                        font-size: 11.5px;
+                                        color: #7d8694;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                Rectangle { height: 3px; }
+                                Text {
+                                    text: "区域按钮按显示器实际方向与数量现场生成（主屏、副屏都支持）";
+                                    font-size: 12px;
+                                    color: #8b93a1;
+                                }
+                                Rectangle { height: 10px; }
+
+                                if (root.monitors.length == 0) : Rectangle {
+                                    height: 52px;
+                                    border-radius: 10px;
+                                    background: #1b1e23;
+                                    border-color: #2a2f36;
+                                    border-width: 1px;
+                                    Text {
+                                        x: 14px;
+                                        width: parent.width - 28px;
+                                        height: 100%;
+                                        text: "未检测到显示器（分屏功能暂不可用）";
+                                        font-size: 12px;
+                                        color: #8b93a1;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                                if (root.monitors.length > 0) : GridLayout {
+                                    spacing: 10px;
+                                    for r in root.monitor-rows : Row {
+                                        if (r * 2 < root.monitors.length) : MonitorItem {
+                                            horizontal-stretch: 1;
+                                            m: root.monitors[r * 2];
+                                        }
+                                        if (r * 2 + 1 < root.monitors.length) : MonitorItem {
+                                            horizontal-stretch: 1;
+                                            m: root.monitors[r * 2 + 1];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ------------------------- ④ 常规设置 -------------------------
+                    if (root.current-page == 3) : VerticalLayout {
+                        vertical-stretch: 1;
+                        min-height: 0px;
+                        spacing: 12px;
+
+                        // 启动与常驻
+                        Rectangle {
+                            height: 166px;
+                            background: #202329;
+                            border-color: #2c3037;
+                            border-width: 1px;
+                            border-radius: 12px;
+
+                            VerticalLayout {
+                                padding-top: 14px;
+                                padding-bottom: 14px;
+                                padding-left: 18px;
+                                padding-right: 18px;
+                                spacing: 0;
+
+                                CardTitle {
+                                    text: "启动与常驻";
+                                    icon: "M12 3 L12 13 M8 7 L12 3 L16 7 M4 14 L4 18 C4 19.1 4.9 20 6 20 L18 20 C19.1 20 20 19.1 20 18 L20 14";
+                                }
+                                HorizontalLayout {
+                                    padding-top: 11px;
+                                    padding-bottom: 11px;
+                                    padding-left: 0px;
+                                    padding-right: 0px;
+                                    spacing: 12px;
+                                    cross-axis-alignment: center;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        spacing: 2px;
+                                        Text { text: "开机自启"; font-size: 13px; font-weight: 500; color: #dfe5ec; }
+                                        Text {
+                                            text: "登录 Windows 后自动在托盘常驻（--silent），不弹出设置窗口";
+                                            font-size: 11.5px;
+                                            color: #8b93a1;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    Switch {
+                                        checked: root.autostart;
+                                        toggled(v) => {
+                                            root.autostart = v;
+                                            root.autostart-toggled(v);
+                                        }
+                                    }
+                                }
+                                Rectangle { height: 1px; background: #2a2f36; }
+                                HorizontalLayout {
+                                    padding-top: 11px;
+                                    padding-bottom: 11px;
+                                    padding-left: 0px;
+                                    padding-right: 0px;
+                                    spacing: 12px;
+                                    cross-axis-alignment: center;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        spacing: 2px;
+                                        Text { text: "关闭设置窗口"; font-size: 13px; font-weight: 500; color: #dfe5ec; }
+                                        Text {
+                                            text: "只是收进托盘继续运行；要彻底退出请用托盘菜单「退出」";
+                                            font-size: 11.5px;
+                                            color: #8b93a1;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    Rectangle {
+                                        width: 82px;
+                                        height: 24px;
+                                        border-radius: 12px;
+                                        background: #16281f;
+                                        border-color: #1e4a37;
+                                        border-width: 1px;
+                                        Text {
+                                            x: 0;
+                                            width: 100%;
+                                            height: 100%;
+                                            text: "托盘常驻";
+                                            font-size: 11.5px;
+                                            font-weight: 600;
+                                            color: #34d399;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 配置与数据
+                        Rectangle {
+                            height: 212px;
+                            background: #202329;
+                            border-color: #2c3037;
+                            border-width: 1px;
+                            border-radius: 12px;
+
+                            VerticalLayout {
+                                padding-top: 14px;
+                                padding-bottom: 14px;
+                                padding-left: 18px;
+                                padding-right: 18px;
+                                spacing: 0;
+
+                                CardTitle {
+                                    text: "配置与数据";
+                                    icon: "M4 7 C4 5.3 7.6 4 12 4 C16.4 4 20 5.3 20 7 C20 8.7 16.4 10 12 10 C7.6 10 4 8.7 4 7 Z M4 7 L4 17 C4 18.7 7.6 20 12 20 C16.4 20 20 18.7 20 17 L20 7 M4 12 C4 13.7 7.6 15 12 15 C16.4 15 20 13.7 20 12";
+                                }
+                                HorizontalLayout {
+                                    padding-top: 11px;
+                                    padding-bottom: 11px;
+                                    padding-left: 0px;
+                                    padding-right: 0px;
+                                    spacing: 12px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        spacing: 2px;
+                                        Text { text: "配置文件"; font-size: 13px; font-weight: 500; color: #dfe5ec; }
+                                        Text {
+                                            text: "删除后下次启动恢复默认设置（首次启动默认暂停轮播）";
+                                            font-size: 11.5px;
+                                            color: #8b93a1;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Rectangle {
+                                        horizontal-stretch: 1;
+                                        height: 34px;
+                                        border-radius: 8px;
+                                        background: #1a1d22;
+                                        border-color: #30353d;
+                                        border-width: 1px;
+                                        Text {
+                                            x: 12px;
+                                            width: parent.width - 24px;
+                                            height: 100%;
+                                            text: "%AppData%\\Multipane\\config.json";
+                                            font-family: "Consolas";
+                                            font-size: 12px;
+                                            color: #c7d0db;
+                                            vertical-alignment: center;
+                                            overflow: elide;
+                                        }
+                                    }
+                                    Btn {
+                                        text: "打开配置目录";
+                                        width: 116px;
+                                        height: 34px;
+                                        clicked => { root.open-config-dir(); }
+                                    }
+                                }
+                                Rectangle { height: 10px; }
+                                Rectangle { height: 1px; background: #2a2f36; }
+                                HorizontalLayout {
+                                    padding-top: 11px;
+                                    padding-bottom: 11px;
+                                    padding-left: 0px;
+                                    padding-right: 0px;
+                                    spacing: 12px;
+                                    VerticalLayout {
+                                        horizontal-stretch: 1;
+                                        min-width: 0px;
+                                        spacing: 2px;
+                                        Text { text: "错误日志"; font-size: 13px; font-weight: 500; color: #dfe5ec; }
+                                        Text {
+                                            text: "%AppData%\\Multipane\\error.log · 只在出错时写入，可随时删除";
+                                            font-size: 11.5px;
+                                            color: #8b93a1;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 使用提示
+                        Rectangle {
+                            height: 132px;
+                            background: #202329;
+                            border-color: #2c3037;
+                            border-width: 1px;
+                            border-radius: 12px;
+
+                            VerticalLayout {
+                                padding-top: 14px;
+                                padding-bottom: 14px;
+                                padding-left: 18px;
+                                padding-right: 18px;
+                                spacing: 0;
+
+                                CardTitle {
+                                    text: "使用提示";
+                                    icon: "M12 3 C16.97 3 21 7.03 21 12 C21 16.97 16.97 21 12 21 C7.03 21 3 16.97 3 12 C3 7.03 7.03 3 12 3 Z M12 11 L12 16 M12 8 L12 8.01";
+                                }
+                                Rectangle { height: 10px; }
+                                VerticalLayout {
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { text: "1"; font-size: 12px; font-weight: 700; color: #A3B8FF; vertical-alignment: center; }
+                                        Text {
+                                            text: "首次启动默认暂停轮播，选好文件夹后点「恢复轮播」才会开始换壁纸。";
+                                            font-size: 12px;
+                                            color: #9aa3b0;
+                                            horizontal-stretch: 1;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { text: "2"; font-size: 12px; font-weight: 700; color: #A3B8FF; vertical-alignment: center; }
+                                        Text {
+                                            text: "使用 Wallpaper Engine / Lively 等动态壁纸时，请关闭左下角「启用壁纸」——壁纸一侧全部停用，不碰当前壁纸。";
+                                            font-size: 12px;
+                                            color: #9aa3b0;
+                                            horizontal-stretch: 1;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text { text: "3"; font-size: 12px; font-weight: 700; color: #A3B8FF; vertical-alignment: center; }
+                                        Text {
+                                            text: "单实例运行，重复双击只会把已打开的设置窗口叫到前面。";
+                                            font-size: 12px;
+                                            color: #9aa3b0;
+                                            horizontal-stretch: 1;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // ------------------------- ⑤ 关于 -------------------------
+                    if (root.current-page == 4) : VerticalLayout {
+                        vertical-stretch: 1;
+                        min-height: 0px;
+
+                        Rectangle { vertical-stretch: 1; }
+
+                        HorizontalLayout {
+                            alignment: center;
+
+                            Rectangle {
+                                width: 560px;
+                                height: 452px;
+                                background: #202329;
+                                border-color: #2c3037;
+                                border-width: 1px;
+                                border-radius: 12px;
+
+                            VerticalLayout {
+                                padding-top: 30px;
+                                padding-bottom: 26px;
+                                padding-left: 34px;
+                                padding-right: 34px;
+                                spacing: 0px;
+                                alignment: center;
+
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        Rectangle {
+                                            width: 72px;
+                                            height: 72px;
+                                            border-radius: 20px;
+                                            background: @linear-gradient(145deg, #6C89FF 0%, #3F5FE1 100%);
+                                            Rectangle { x: 17px; y: 17px; width: 16px; height: 38px; border-radius: 4px; background: #ffffff; opacity: 0.95; }
+                                            Rectangle { x: 39px; y: 17px; width: 16px; height: 38px; border-radius: 4px; background: #ffffff; opacity: 0.55; }
+                                        }
+                                    }
+                                    Rectangle { height: 12px; }
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        spacing: 8px;
+                                        Text { text: "Multipane"; font-size: 22px; font-weight: 700; color: #eef1f4; }
+                                        Text { text: "多格"; font-size: 19px; font-weight: 500; color: #b6bdc8; vertical-alignment: center; }
+                                    }
+                                    Rectangle { height: 3px; }
+                                    Text {
+                                        text: "版本 v1.2.0";
+                                        font-size: 12px;
+                                        color: #8b93a1;
+                                        horizontal-alignment: center;
+                                    }
+                                    Rectangle { height: 12px; }
+                                    Text {
+                                        text: "轻量的多屏管理与壁纸同步工具。\n多屏同图轮播 + 任意窗口一键分屏，单文件 exe，不联网、无遥测。";
+                                        font-size: 13px;
+                                        color: #b6bdc8;
+                                        horizontal-alignment: center;
+                                        wrap: word-wrap;
+                                    }
+                                    Rectangle { height: 14px; }
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        spacing: 8px;
+                                        AboutTag { text: "MIT OR Apache-2.0"; width: 132px; }
+                                        AboutTag { text: "Rust + Slint"; width: 96px; }
+                                    }
+                                    Rectangle { height: 8px; }
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        spacing: 8px;
+                                        AboutTag { text: "Windows 10 / 11 x64"; width: 140px; }
+                                        AboutTag { text: "单文件 · 常驻约 6 MB"; width: 148px; }
+                                    }
+                                    Rectangle { height: 18px; }
+                                    Rectangle {
+                                        width: 100%;
+                                        height: 46px;
+                                        border-radius: 10px;
+                                        background: #1a1d22;
+                                        border-color: #2c3138;
+                                        border-width: 1px;
+                                        HorizontalLayout {
+                                            alignment: center;
+                                            cross-axis-alignment: center;
+                                            spacing: 10px;
+                                            Rectangle {
+                                                width: 22px;
+                                                height: 22px;
+                                                border-radius: 6px;
+                                                background: @linear-gradient(135deg, #38bdf8 0%, #0ea5e9 100%);
+                                                Text {
+                                                    text: "S";
+                                                    font-size: 13px;
+                                                    font-weight: 800;
+                                                    color: #05202e;
+                                                    horizontal-alignment: center;
+                                                    vertical-alignment: center;
+                                                }
+                                            }
+                                            Text {
+                                                text: "界面使用 Slint 绘制 · Royalty-free 2.0 许可，请保留此标识";
+                                                font-size: 12px;
+                                                color: #9aa3b0;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                    Rectangle { height: 16px; }
+                                    HorizontalLayout {
+                                        alignment: center;
+                                        spacing: 8px;
+                                        Btn {
+                                            text: "项目主页";
+                                            primary: true;
+                                            width: 88px;
+                                            clicked => { root.open-url("https://github.com/Ar-yolo/multipane"); }
+                                        }
+                                        Btn {
+                                            text: "查看更新日志";
+                                            ghost: true;
+                                            width: 104px;
+                                            clicked => { root.open-url("https://github.com/Ar-yolo/multipane/blob/master/CHANGELOG.md"); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Rectangle { vertical-stretch: 1; }
+                    }
+
+                    // 每页底部固定状态栏：普通为主色浅字，热键冲突 / 错误为红底红边
+                    Rectangle {
+                        height: 36px;
+                        background: root.hotkey-error != "" ? #3a1f22 : #202329;
+                        border-color: root.hotkey-error != "" ? #7f3b41 : #2c3037;
+                        border-width: 1px;
+                        border-radius: 8px;
+
+                        HorizontalLayout {
+                            padding-top: 0px;
+                            padding-bottom: 0px;
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            spacing: 10px;
+                            Text {
+                                text: root.hotkey-error != "" ? root.hotkey-error : root.status;
+                                color: root.hotkey-error != "" ? #fca5a5 : #A3B8FF;
+                                font-size: 12px;
+                                vertical-alignment: center;
+                                horizontal-stretch: 1;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: root.status-tip;
+                                color: #7d8694;
+                                font-size: 11.5px;
+                                vertical-alignment: center;
+                            }
                         }
                     }
                 }
@@ -564,7 +2506,7 @@ component IconRow inherits Rectangle {
         Text {
             width: 26px;
             text: code;
-            color: #2dd4bf;
+            color: #3F5FE1;
             font-size: 15px;
             font-weight: 700;
             vertical-alignment: center;

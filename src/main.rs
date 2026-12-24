@@ -22,7 +22,7 @@ mod winutil;
 
 slint::include_modules!();
 
-use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel};
+use slint::{ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, VecModel};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -1531,7 +1531,6 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
 
     let cfg = Arc::new(Mutex::new(config::load()));
     let worker = Arc::new(StaWorker::new());
-    let monitor_total = query_monitor_count(&worker);
 
     // 路径 -> 行号、正在排队的缩略图、当前生效的壁纸、上一条高亮行
     let row_of: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -1641,9 +1640,7 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
         ui.set_paused(c.paused);
         ui.set_wallpaper_enabled(c.wallpaper_enabled);
         ui.set_autostart(autostart::is_enabled());
-        ui.set_monitor_info(
-            format!("{monitor_total} 台显示器 · Fill 模式").into(),
-        );
+        refresh_monitors(&ui);
         refresh_list(&ui, &c, &row_of, &active_row);
         if !c.last_file.is_empty() {
             if let Ok(mut p) = current_path.lock() {
@@ -1690,7 +1687,7 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
                 .unwrap_or(true);
             if !enabled {
                 if let Some(u) = ui_w.upgrade() {
-                    u.set_status("壁纸功能已关闭 · 先在上方勾选「启用壁纸」".into());
+                    u.set_status("壁纸功能已关闭 · 先打开左下角「启用壁纸」".into());
                 }
                 return;
             }
@@ -1783,7 +1780,7 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
         ui.on_next_now(move || {
             if !cfg_c.lock().map(|c| c.wallpaper_enabled).unwrap_or(true) {
                 if let Some(u) = ui_w.upgrade() {
-                    u.set_status("壁纸功能已关闭 · 先在上方勾选「启用壁纸」".into());
+                    u.set_status("壁纸功能已关闭 · 先打开左下角「启用壁纸」".into());
                 }
                 return;
             }
@@ -1802,7 +1799,7 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
         ui.on_toggle_pause(move || {
             if !cfg_c.lock().map(|c| c.wallpaper_enabled).unwrap_or(true) {
                 if let Some(u) = ui_w.upgrade() {
-                    u.set_status("壁纸功能已关闭 · 先在上方勾选「启用壁纸」".into());
+                    u.set_status("壁纸功能已关闭 · 先打开左下角「启用壁纸」".into());
                 }
                 return;
             }
@@ -1929,7 +1926,7 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
         ui.on_activate(move |idx| {
             let Some(u) = ui_w.upgrade() else { return };
             if !cfg_c.lock().map(|c| c.wallpaper_enabled).unwrap_or(true) {
-                u.set_status("壁纸功能已关闭 · 先在上方勾选「启用壁纸」".into());
+                u.set_status("壁纸功能已关闭 · 先打开左下角「启用壁纸」".into());
                 return;
             }
             let items = u.get_items();
@@ -1944,6 +1941,54 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
         });
     }
 
+    // ---- 新界面回调：刷新显示器 / 打开配置目录 / 打开项目链接 ----
+    {
+        let ui_w = ui.as_weak();
+        ui.on_refresh_monitors(move || {
+            if let Some(u) = ui_w.upgrade() {
+                refresh_monitors(&u);
+            }
+        });
+    }
+    {
+        ui.on_open_config_dir(move || {
+            let dir = config::data_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::process::Command::new("explorer").arg(dir).spawn();
+        });
+    }
+    {
+        ui.on_open_url(move |url| {
+            let url = url.to_string();
+            config::log_line(&format!("open-url: {url}"));
+            // 界面里只有两个固定链接；校验前缀，别把任意字符串交给 shell
+            if url == "https://github.com/Ar-yolo/multipane"
+                || url.starts_with("https://github.com/Ar-yolo/multipane/")
+            {
+                // 直接用 ShellExecuteW("open") 交给系统默认浏览器（关联由 Shell 决定，
+                // 比 cmd /C start 稳：不再经过一次命令解释器，也不依赖 cmd 的参数转义）
+                use windows::Win32::UI::Shell::ShellExecuteW;
+                use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+                use windows::core::{HSTRING, PCWSTR};
+                let verb = HSTRING::from("open");
+                let target = HSTRING::from(url.as_str());
+                let r = unsafe {
+                    ShellExecuteW(
+                        None,
+                        PCWSTR(verb.as_ptr()),
+                        PCWSTR(target.as_ptr()),
+                        PCWSTR::null(),
+                        PCWSTR::null(),
+                        SW_SHOWNORMAL,
+                    )
+                };
+                if r.0 as isize <= 32 {
+                    config::log_line(&format!("open-url: ShellExecuteW 失败 code={}", r.0 as isize));
+                }
+            }
+        });
+    }
+
     // 设置界面没有「退出」按钮（原来紧挨「保存设置」，72px 宽，误触即丢托盘常驻）。
     // 退出只剩托盘两条路径，各自在下面留痕。
 
@@ -1952,6 +1997,7 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
         let ui_w = ui.as_weak();
         tray.on_open_ui(move || {
             if let Some(u) = ui_w.upgrade() {
+                refresh_monitors(&u);
                 let _ = u.show();
             }
             winutil::bring_to_front(APP_TITLE);
@@ -2047,7 +2093,7 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
         let ui_w = ui.as_weak();
         tray.on_show_about(move || {
             if let Some(u) = ui_w.upgrade() {
-                u.set_show_about(true);
+                u.set_current_page(4);
                 let _ = u.show();
             }
             winutil::bring_to_front(APP_TITLE);
@@ -2071,6 +2117,11 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
     // softbuffer 表面和局部渲染缓存一直占着（实测常驻从 5.7 MB 涨到 14.6 MB 不回落）。
     // PickerHost 在唤出时现建窗口，收起时连同原生窗口一起释放，静止回落到约 7 MB。
     let picker_host = panel::PickerHost::new();
+
+    {
+        let host = picker_host.clone();
+        ui.on_open_manager(move || host.open());
+    }
 
     let menu_state = Rc::new(MenuState {
         hwnd: Cell::new(0),
@@ -2184,6 +2235,7 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
             let ui_w = ui_w.clone();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(u) = ui_w.upgrade() {
+                    refresh_monitors(&u);
                     let _ = u.show();
                 }
                 winutil::bring_to_front(APP_TITLE);
@@ -2195,7 +2247,7 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
         show_settings_window(&ui);
     }
     if show_about_at_start {
-        ui.set_show_about(true);
+        ui.set_current_page(4);
     }
     tray.show()?;
 
@@ -2210,6 +2262,7 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
         });
         HOTKEY_LABEL.with(|h| *h.borrow_mut() = combo.label());
         ui.set_hotkey_text(combo.label().into());
+        set_hotkey_display(&ui, &combo.label());
 
         let host = picker_host.clone();
         panel::set_fire_callback(Rc::new(move || host.toggle()));
@@ -2254,6 +2307,7 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
                 Ok(()) => {
                     HOTKEY_LABEL.with(|h| *h.borrow_mut() = label.clone());
                     u.set_hotkey_text(label.clone().into());
+                    set_hotkey_display(&u, &label);
                     // 改键立即落盘：热键是高频操作，不该依赖用户再点一次"保存设置"
                     if let Ok(mut c) = cfg_c.lock() {
                         c.hotkey = label.clone();
@@ -2303,13 +2357,64 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
 
 // ---------- 辅助 ----------
 
-fn query_monitor_count(worker: &Arc<StaWorker>) -> usize {
-    let (tx, rx) = std::sync::mpsc::channel();
-    worker.post(move || {
-        let n = wallpaper::list_monitors().map(|v| v.len()).unwrap_or(0);
-        let _ = tx.send(n);
-    });
-    rx.recv_timeout(Duration::from_secs(5)).unwrap_or(0)
+/// 现场枚举显示器并填充「窗口分屏」页与概览卡的显示器信息。
+///
+/// 只在打开设置窗口 / 切到分屏页 / 点导航时调用（display::enumerate 不装监听、不起线程），
+/// 常驻态零开销。分辨率取整屏物理像素，缩放取有效 DPI（96 → 100%）。
+fn refresh_monitors(ui: &AppWindow) {
+    let list = display::enumerate();
+    let mut rows: Vec<MonitorRow> = Vec::with_capacity(list.len());
+    let mut parts: Vec<String> = Vec::with_capacity(list.len());
+    for m in &list {
+        let label = format!("{} #{}", if m.primary { "主屏" } else { "副屏" }, m.index);
+        let size = format!(
+            "{} × {}",
+            m.full.right - m.full.left,
+            m.full.bottom - m.full.top
+        );
+        let scale_pct = (m.dpi as f64 * 100.0 / 96.0).round() as u32;
+        rows.push(MonitorRow {
+            label: label.clone().into(),
+            size: size.clone().into(),
+            scale: format!("缩放 {scale_pct}%").into(),
+            orientation: if m.landscape() { "横屏" } else { "竖屏" }.into(),
+            primary: m.primary,
+        });
+        // 概览卡的副标题要在一行里放下（超长时卡片内 elide），这里用短标签
+        parts.push(format!(
+            "{} {size}",
+            if m.primary { "主屏" } else { "副屏" }
+        ));
+    }
+    let n = list.len();
+    ui.set_monitors(ModelRc::new(VecModel::from(rows)));
+    ui.set_monitor_info(
+        if n == 0 {
+            "未检测到显示器".to_string()
+        } else {
+            format!("{n} 台显示器 · Fill 模式")
+        }
+        .into(),
+    );
+    ui.set_monitor_summary(
+        if n == 0 {
+            "未检测到显示器".to_string()
+        } else {
+            format!("{n} 台显示器：{}", parts.join(" · "))
+        }
+        .into(),
+    );
+}
+
+/// 把生效热键同步到界面：概览卡文字 + 「窗口分屏」页的键帽。
+/// 只在启动 / 改键成功后调用，输入框里未应用的半截内容不会影响键帽。
+fn set_hotkey_display(ui: &AppWindow, label: &str) {
+    ui.set_hotkey_active(label.into());
+    let keys: Vec<SharedString> = label
+        .split('+')
+        .map(|k| k.trim().to_string().into())
+        .collect();
+    ui.set_hotkey_keys(ModelRc::new(VecModel::from(keys)));
 }
 
 /// 自检截图的输出路径：默认放系统临时目录下的 multipane-e2e，
@@ -2357,6 +2462,7 @@ fn taskbar_is_light() -> bool {
 ///
 /// 抽成函数是因为它有两个调用点：正常启动，和"热键被占用，静默启动也要把人叫出来"。
 fn show_settings_window(ui: &AppWindow) {
+    refresh_monitors(ui);
     if let Err(e) = ui.show() {
         config::log_line(&format!("show settings failed: {e}"));
         return;
@@ -2462,8 +2568,8 @@ fn sync_tray(tray: &AppTray, paused: bool, enabled: bool) {
 // ---------- 自绘托盘菜单 ----------
 
 /// 主窗口初始尺寸（逻辑像素）。app.slint 里不写死尺寸，只为让窗口可调整。
-const DEFAULT_WIN_W: f32 = 780.0;
-const DEFAULT_WIN_H: f32 = 800.0;
+const DEFAULT_WIN_W: f32 = 1180.0;
+const DEFAULT_WIN_H: f32 = 780.0;
 
 /// 设置窗口标题。与 ui/app.slint 里 `AppWindow.title` 保持一致：
 /// winutil::bring_to_front 靠标题 FindWindow 找窗口，两处不同名就置前失败。
@@ -2645,7 +2751,6 @@ fn refresh_list(
     if let Some(vm) = model.as_any().downcast_ref::<VecModel<WallpaperItem>>() {
         vm.set_vec(items);
     }
-    ui.set_row_count(((total + 2) / 3) as i32);
     ui.set_count_info(
         format!(
             "{total} 张图片{}",
