@@ -291,7 +291,9 @@ component Card inherits Rectangle {
 
             if root.data.has-thumb: Image {
                 source: root.data.thumb;
-                image-fit: cover;
+                // 缩略图按图区物理像素 + 原窗口比例生成，这里 contain 居中 1:1 呈现：
+                // 不拉伸、不裁切，竖长/宽扁窗口空出的两侧或上下露出深色底。
+                image-fit: contain;
                 width: parent.width;
                 height: parent.height;
             }
@@ -401,6 +403,95 @@ component Card inherits Rectangle {
     }
 }
 
+// 翻页控件组：上一页 / 页码 / 下一页。只在多页时使用。
+// 抽成组件是为了底栏的两个分支共用：有状态条时它跟在状态条右侧，无状态条时单独居中。
+component Pager inherits HorizontalLayout {
+    in property <int> page: 0;
+    in property <int> page-count: 1;
+    callback step(delta: int);
+
+    spacing: 8px;
+
+    // 上一页
+    Rectangle {
+        width: 76px;
+        height: 34px;
+        border-radius: 9px;
+        border-width: 1px;
+        border-color: root.page > 0 ? (prev-ta.has-hover ? #3a4658 : #2e3846) : #222a35;
+        background: root.page <= 0 ? #171b22
+            : prev-ta.pressed ? #2c3646
+            : prev-ta.has-hover ? #242c39
+            : #1b212b;
+        animate background { duration: 90ms; easing: ease-out; }
+        animate border-color { duration: 90ms; easing: ease-out; }
+        Text {
+            text: "‹ 上一页";
+            color: root.page > 0 ? #d3dbe6 : #4c5563;
+            font-size: 12.5px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            width: parent.width;
+            height: parent.height;
+        }
+        prev-ta := TouchArea {
+            enabled: root.page > 0;
+            mouse-cursor: pointer;
+            clicked => {
+                root.step(-1);
+            }
+        }
+    }
+
+    // 页码：胶囊底
+    Rectangle {
+        width: 56px;
+        height: 34px;
+        border-radius: 9px;
+        background: #191e27;
+        Text {
+            text: (root.page + 1) + " / " + root.page-count;
+            color: #b9c3d1;
+            font-size: 12.5px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            width: parent.width;
+            height: parent.height;
+        }
+    }
+
+    // 下一页
+    Rectangle {
+        width: 76px;
+        height: 34px;
+        border-radius: 9px;
+        border-width: 1px;
+        border-color: root.page + 1 < root.page-count ? (next-ta.has-hover ? #3a4658 : #2e3846) : #222a35;
+        background: root.page + 1 >= root.page-count ? #171b22
+            : next-ta.pressed ? #2c3646
+            : next-ta.has-hover ? #242c39
+            : #1b212b;
+        animate background { duration: 90ms; easing: ease-out; }
+        animate border-color { duration: 90ms; easing: ease-out; }
+        Text {
+            text: "下一页 ›";
+            color: root.page + 1 < root.page-count ? #d3dbe6 : #4c5563;
+            font-size: 12.5px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+            width: parent.width;
+            height: parent.height;
+        }
+        next-ta := TouchArea {
+            enabled: root.page + 1 < root.page-count;
+            mouse-cursor: pointer;
+            clicked => {
+                root.step(1);
+            }
+        }
+    }
+}
+
 export component PickerWindow inherits Window {
     // 与 main.rs 的 PICKER_TITLE 一致：置前 / 摆位都靠标题 FindWindow
     title: "分屏管理";
@@ -420,10 +511,10 @@ export component PickerWindow inherits Window {
     // 当前页卡片行数：满页最多 6 张（2 行），空页或 1~3 张时为 1 行。
     // 不用除法算：Slint 的 `/` 是浮点除法，8/3=2.666 会把高度算成 808px。
     property <int> card-rows: root.cards.length > 3 ? 2 : 1;
-    // 高度跟着卡片行数走：单行 372、两行（满页 6 张）634。
+    // 高度跟着卡片行数走：有底栏时单行 372 / 两行 634，无底栏时各少 48px（324 / 586）。
     // 上下左右各留 16px 深色边距（1000px 网格 + 2×16 = 1032），
     // 内容少了也不留一大圈空边。与 panel.rs 的 picker_logical_height 保持一致。
-    height: 110px + 262px * root.card-rows;
+    height: (root.has-footer ? 110px : 62px) + 262px * root.card-rows;
     background: root.acrylic ? transparent : #14171d;
     default-font-family: "Microsoft YaHei UI";
     default-font-size: 13px;
@@ -439,6 +530,9 @@ export component PickerWindow inherits Window {
     in property <int> total-windows: 0;
     in property <string> status: "";
     in property <bool> status-error: false;
+    // 底栏只在「有运行反馈（状态文本非空）」或「多页需要翻页」时出现；
+    // 空闲时整行不参与布局，窗口高度少 48px（与 panel.rs 的 PICKER_FOOTER_H 同步）
+    property <bool> has-footer: root.status != "" || root.page-count > 1;
     in property <string> hotkey-label: "";
     // 亚克力（Mica/Acrylic）实验开关。默认 false —— 不透明背景是"低占用"的前提：
     // 透明窗口要求 GPU 渲染器，实测常驻私有内存 9.9 MB → 93.3 MB（亚克力本身 0 MB）。
@@ -446,6 +540,8 @@ export component PickerWindow inherits Window {
     in-out property <bool> acrylic: false;
     // 当前选中的卡片（鼠标悬停即切换）。键盘 1/2/3 作用在这张卡上。
     in-out property <int> selected: 0;
+    // 快捷键帮助气泡是否展开：点右上角 ? 切换，悬停到卡片上时自动收起
+    in-out property <bool> help-open: false;
 
     callback place(index: int, zone: int);
     // 点卡片本体：zone 固定为主屏全屏
@@ -455,12 +551,14 @@ export component PickerWindow inherits Window {
     callback cancel();
     // 翻页：delta = -1 上一页 / +1 下一页
     callback page_step(delta: int);
+    // 底栏出现/消失使窗口高度变化时通知 Rust 侧重新 fit（保持顶部位置，向下伸缩）
+    callback footer_changed();
 
     // 根是带圆角的 Rectangle：外框 12px 圆角 + 1px 描边，和卡片圆角一致。
     // 尺寸用显式常量/公式，不引用 parent.width，避免"按内容自适应"的循环。
     Rectangle {
         width: 1032px;
-        height: 110px + 262px * root.card-rows;
+        height: (root.has-footer ? 110px : 62px) + 262px * root.card-rows;
         border-radius: 12px;
         background: root.acrylic ? transparent : #14171d;
         border-width: root.acrylic ? 0px : 1px;
@@ -476,43 +574,67 @@ export component PickerWindow inherits Window {
             spacing: 14px;
             alignment: center;
 
-            // 头部 30px：标题 16/600 + 窗口数胶囊 + 操作提示 + 关闭按钮
-            // 胶囊 22px 矮于 30px 行高，交叉轴居中（默认 stretch 会让它贴顶）。
+            // 头部 30px：左侧 = 2×2 宫格图标 + 窗口数（极简：不写标题文案，
+            // 这层的语义由“按热键唤起”的语境自明，只有数量是变动信息）；
+            // 右侧 = ?（点开快捷键气泡）+ 关闭。
             HorizontalLayout {
                 height: 30px;
                 spacing: 10px;
                 cross-axis-alignment: center;
 
+                // 2×2 宫格图标：四个 6×6 小方块，用 Rectangle 画而非字体字符，
+                // 避免不同 DPI 下字形基线漂移
+                VerticalLayout {
+                    spacing: 3px;
+                    HorizontalLayout {
+                        spacing: 3px;
+                        Rectangle { width: 6px; height: 6px; border-radius: 1.5px; background: #7e8897; }
+                        Rectangle { width: 6px; height: 6px; border-radius: 1.5px; background: #7e8897; }
+                    }
+                    HorizontalLayout {
+                        spacing: 3px;
+                        Rectangle { width: 6px; height: 6px; border-radius: 1.5px; background: #7e8897; }
+                        Rectangle { width: 6px; height: 6px; border-radius: 1.5px; background: #7e8897; }
+                    }
+                }
                 Text {
-                    text: "选择窗口，指定它落在哪块区域";
-                    color: #f0f4f9;
-                    font-size: 16px;
-                    font-weight: 600;
+                    text: root.total-windows + " 个窗口";
+                    color: #8d98a8;
+                    font-size: 13px;
                     vertical-alignment: center;
                 }
+                Rectangle { horizontal-stretch: 1; }
+                // 帮助按钮 ?：点击切换气泡。不用 hover 展开 —— 指针从按钮移进气泡时
+                // 会先离开按钮，靠 hover 维持会闪断；点击固定展开最稳，也不需要定时器。
                 Rectangle {
-                    width: 78px;
-                    height: 22px;
-                    border-radius: 11px;
-                    background: #1c212a;
+                    width: 30px;
+                    height: 30px;
+                    border-radius: 15px;
+                    background: help-btn.pressed ? #2c3646
+                        : help-btn.has-hover || root.help-open ? #242c39
+                        : #1c212a;
                     border-width: 1px;
-                    border-color: #2a3240;
+                    border-color: help-btn.pressed ? #44526a
+                        : help-btn.has-hover || root.help-open ? #3a4658
+                        : #2d3644;
+                    animate background { duration: 90ms; easing: ease-out; }
+                    animate border-color { duration: 90ms; easing: ease-out; }
                     Text {
-                        text: root.total-windows + " 个窗口";
-                        color: #a9b4c3;
-                        font-size: 12px;
+                        text: "?";
+                        color: help-btn.has-hover || root.help-open ? #e6edf7 : #9aa5b4;
+                        font-size: 13px;
+                        font-weight: 600;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                         width: parent.width;
                         height: parent.height;
                     }
-                }
-                Rectangle { horizontal-stretch: 1; }
-                Text {
-                    text: "悬停卡片显示分屏区 · 点卡片 = 主屏全屏 · 数字键 = 区域 · ←/→ 翻页 · × = 关闭";
-                    color: #7e8897;
-                    font-size: 12px;
-                    vertical-alignment: center;
+                    help-btn := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.help-open = !root.help-open;
+                        }
+                    }
                 }
                 Rectangle {
                     width: 60px;
@@ -565,6 +687,7 @@ export component PickerWindow inherits Window {
                             data: root.cards[r * 3 + c];
                             hovered(i) => {
                                 root.selected = i;
+                                root.help-open = false;
                             }
                             place(zone) => {
                                 root.place(r * 3 + c, zone);
@@ -583,118 +706,56 @@ export component PickerWindow inherits Window {
                 }
             }
 
-            // 状态栏 + 翻页条：同一行。状态条占满剩余宽度，翻页控件只在多页时出现。
-            HorizontalLayout {
-                alignment: center;
+            // 状态栏 + 翻页条：只有「有状态文本」或「多页需要翻页」时才出现。
+            // 空闲时整行不参与布局（窗口高度同步少 48px），说明类文案统一收在右上角 ? 气泡里。
+            // 两个分支各自把「拉伸的矩形」放在无条件位置（不出现在 if 元素上挂
+            // horizontal-stretch：那样条件元素会塌成 0 宽、状态条只剩空白）。
+            if root.status != "" : HorizontalLayout {
+                width: 1000px;
+                height: 34px;
+                spacing: 8px;
 
-                HorizontalLayout {
-                    width: 1000px;
+                // 状态条：运行时反馈（出错/授权/已摆放/关闭结果）
+                Rectangle {
+                    horizontal-stretch: 1;
                     height: 34px;
-                    spacing: 8px;
+                    border-radius: 10px;
+                    background: root.status-error ? #2a1e20 : #191e27;
+                    border-width: 1px;
+                    border-color: root.status-error ? #4a2b2f : #252d3a;
 
-                    Rectangle {
-                        horizontal-stretch: 1;
-                        height: 34px;
-                        border-radius: 10px;
-                        background: root.status-error ? #2a1e20 : #191e27;
-                        border-width: 1px;
-                        border-color: root.status-error ? #4a2b2f : #252d3a;
-
-                        Text {
-                            text: root.status;
-                            color: root.status-error ? #f2a6a6 : #8d98a8;
-                            font-size: 12px;
-                            x: 12px;
-                            width: parent.width - 24px;
-                            height: parent.height;
-                            vertical-alignment: center;
-                            overflow: elide;
-                        }
+                    Text {
+                        text: root.status;
+                        color: root.status-error ? #f2a6a6 : #8d98a8;
+                        font-size: 12px;
+                        x: 12px;
+                        width: parent.width - 24px;
+                        height: parent.height;
+                        vertical-alignment: center;
+                        overflow: elide;
                     }
+                }
 
-                    // 翻页控件只在多页时参与布局。用 if 而不是 visible：
-                    // Slint 里 visible:false 仍然占位，单页时会在右侧留出一段空白。
-                    if root.page-count > 1 : HorizontalLayout {
-                        spacing: 8px;
+                if root.page-count > 1 : Pager {
+                    page: root.page;
+                    page-count: root.page-count;
+                    step(d) => {
+                        root.page_step(d);
+                    }
+                }
+            }
 
-                        // 上一页
-                        Rectangle {
-                            width: 76px;
-                            height: 34px;
-                            border-radius: 9px;
-                            border-width: 1px;
-                            border-color: root.page > 0 ? (prev-ta.has-hover ? #3a4658 : #2e3846) : #222a35;
-                            background: root.page <= 0 ? #171b22
-                                : prev-ta.pressed ? #2c3646
-                                : prev-ta.has-hover ? #242c39
-                                : #1b212b;
-                            animate background { duration: 90ms; easing: ease-out; }
-                            animate border-color { duration: 90ms; easing: ease-out; }
-                            Text {
-                                text: "‹ 上一页";
-                                color: root.page > 0 ? #d3dbe6 : #4c5563;
-                                font-size: 12.5px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                                width: parent.width;
-                                height: parent.height;
-                            }
-                            prev-ta := TouchArea {
-                                enabled: root.page > 0;
-                                mouse-cursor: pointer;
-                                clicked => {
-                                    root.page_step(-1);
-                                }
-                            }
-                        }
+            // 多页但无状态：只留翻页控件并居中，不再放一条空灰框占位
+            if root.status == "" && root.page-count > 1 : HorizontalLayout {
+                alignment: center;
+                width: 1000px;
+                height: 34px;
 
-                        // 页码：胶囊底
-                        Rectangle {
-                            width: 56px;
-                            height: 34px;
-                            border-radius: 9px;
-                            background: #191e27;
-                            Text {
-                                text: (root.page + 1) + " / " + root.page-count;
-                                color: #b9c3d1;
-                                font-size: 12.5px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                                width: parent.width;
-                                height: parent.height;
-                            }
-                        }
-
-                        // 下一页
-                        Rectangle {
-                            width: 76px;
-                            height: 34px;
-                            border-radius: 9px;
-                            border-width: 1px;
-                            border-color: root.page + 1 < root.page-count ? (next-ta.has-hover ? #3a4658 : #2e3846) : #222a35;
-                            background: root.page + 1 >= root.page-count ? #171b22
-                                : next-ta.pressed ? #2c3646
-                                : next-ta.has-hover ? #242c39
-                                : #1b212b;
-                            animate background { duration: 90ms; easing: ease-out; }
-                            animate border-color { duration: 90ms; easing: ease-out; }
-                            Text {
-                                text: "下一页 ›";
-                                color: root.page + 1 < root.page-count ? #d3dbe6 : #4c5563;
-                                font-size: 12.5px;
-                                horizontal-alignment: center;
-                                vertical-alignment: center;
-                                width: parent.width;
-                                height: parent.height;
-                            }
-                            next-ta := TouchArea {
-                                enabled: root.page + 1 < root.page-count;
-                                mouse-cursor: pointer;
-                                clicked => {
-                                    root.page_step(1);
-                                }
-                            }
-                        }
+                Pager {
+                    page: root.page;
+                    page-count: root.page-count;
+                    step(d) => {
+                        root.page_step(d);
                     }
                 }
             }
@@ -752,6 +813,93 @@ export component PickerWindow inherits Window {
                 }
             }
         }
+
+        // 快捷键帮助气泡：点 ? 展开/收起，绝对定位在 ? 按钮正下方、右缘对齐。
+        // 坐标推导：根宽 1032，右 padding 16，关闭按钮 60 宽 → 关闭右缘 1016、左缘 956；
+        // ? 按钮 30 宽、与关闭间距 10 → ? 右缘 946；气泡 292 宽 → x = 946 - 292 = 654；
+        // y = 上 padding 16 + 头行 30 + 间距 8 = 54。
+        // 高度：上下 padding 24 + 标题 16 + 间距 10 + 6 行 × 18 + 5 个行距 × 6 = 188。
+        // 底部 TouchArea 只是吃掉鼠标，避免指针在气泡上移动时穿透到卡片触发悬停/点击。
+        Rectangle {
+            x: 654px;
+            y: 54px;
+            width: 292px;
+            height: 188px;
+            border-radius: 12px;
+            background: #10151ef5;
+            border-width: 1px;
+            border-color: #3a4557;
+            opacity: reveal;
+            visible: reveal > 0.01;
+            property <float> reveal: root.help-open ? 1.0 : 0.0;
+            animate reveal { duration: 120ms; easing: ease-out; }
+
+            TouchArea {
+                mouse-cursor: default;
+            }
+
+            VerticalLayout {
+                padding-left: 14px;
+                padding-right: 14px;
+                padding-top: 12px;
+                padding-bottom: 12px;
+                spacing: 10px;
+
+                Text {
+                    text: "快捷键与操作";
+                    color: #b9c3d1;
+                    font-size: 12px;
+                    font-weight: 600;
+                    height: 16px;
+                    vertical-alignment: center;
+                }
+
+                VerticalLayout {
+                    spacing: 6px;
+
+                    HorizontalLayout {
+                        height: 18px;
+                        spacing: 8px;
+                        Text { text: "悬停卡片"; color: #e3e9f2; font-size: 12px; width: 84px; vertical-alignment: center; overflow: elide; }
+                        Text { text: "展开分屏区"; color: #8d98a8; font-size: 12px; horizontal-stretch: 1; vertical-alignment: center; }
+                    }
+                    HorizontalLayout {
+                        height: 18px;
+                        spacing: 8px;
+                        Text { text: "点卡片"; color: #e3e9f2; font-size: 12px; width: 84px; vertical-alignment: center; overflow: elide; }
+                        Text { text: "主屏全屏"; color: #8d98a8; font-size: 12px; horizontal-stretch: 1; vertical-alignment: center; }
+                    }
+                    HorizontalLayout {
+                        height: 18px;
+                        spacing: 8px;
+                        Text { text: "数字键 1–6"; color: #e3e9f2; font-size: 12px; width: 84px; vertical-alignment: center; overflow: elide; }
+                        Text { text: "落到对应区域"; color: #8d98a8; font-size: 12px; horizontal-stretch: 1; vertical-alignment: center; }
+                    }
+                    HorizontalLayout {
+                        height: 18px;
+                        spacing: 8px;
+                        Text { text: "← / →"; color: #e3e9f2; font-size: 12px; width: 84px; vertical-alignment: center; overflow: elide; }
+                        Text { text: "翻页（滚轮同样）"; color: #8d98a8; font-size: 12px; horizontal-stretch: 1; vertical-alignment: center; }
+                    }
+                    HorizontalLayout {
+                        height: 18px;
+                        spacing: 8px;
+                        Text { text: "卡片 ×"; color: #e3e9f2; font-size: 12px; width: 84px; vertical-alignment: center; overflow: elide; }
+                        Text { text: "关闭该窗口"; color: #8d98a8; font-size: 12px; horizontal-stretch: 1; vertical-alignment: center; }
+                    }
+                    HorizontalLayout {
+                        height: 18px;
+                        spacing: 8px;
+                        Text { text: "Esc"; color: #e3e9f2; font-size: 12px; width: 84px; vertical-alignment: center; overflow: elide; }
+                        Text { text: "收起选择层"; color: #8d98a8; font-size: 12px; horizontal-stretch: 1; vertical-alignment: center; }
+                    }
+                }
+            }
+        }
+    }
+
+    changed has-footer => {
+        root.footer_changed();
     }
 
     init => {

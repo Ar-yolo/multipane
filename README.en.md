@@ -45,7 +45,7 @@ Multipane does two things, and tries to do them well:
 
 ## Install
 
-1. Download `Multipane-v1.3.0-win-x64.zip` from [Releases](https://github.com/Ar-yolo/multipane/releases).
+1. Download `Multipane-v1.3.1-win-x64.zip` from [Releases](https://github.com/Ar-yolo/multipane/releases).
 2. Extract anywhere and run `multipane.exe` (portable, no installer).
 3. The binary is not code-signed; if SmartScreen appears, choose **More info → Run anyway**.
 

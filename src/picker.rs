@@ -24,9 +24,11 @@ use crate::window::{self, WinInfo};
 const MAX_SRC_W: i32 = 1600;
 const MAX_SRC_H: i32 = 1600;
 
-/// 缩略图输出尺寸（16:9）。界面用 image-fit: cover 裁切显示。
-pub const THUMB_W: u32 = 320;
-pub const THUMB_H: u32 = 180;
+/// 卡片图区的逻辑尺寸（ui/picker.slint：卡片宽 324 − 左右 padding 10×2，图区高 188）。
+/// 实际生成按窗口 DPI 换算成物理像素（100% 304×188、125% 380×235、150% 456×282），
+/// 界面用 image-fit: contain 按 1:1 呈现：不拉伸、不裁切、也不再被渲染器放大发虚。
+pub const BOX_W: f32 = 304.0;
+pub const BOX_H: f32 = 188.0;
 
 pub struct Card {
     pub info: WinInfo,
@@ -59,7 +61,7 @@ pub fn collect(limit: usize) -> Vec<Card> {
             let thumb = if info.iconic {
                 None
             } else {
-                snapshot(info.hwnd)
+                snapshot(info.hwnd, 1.0)
             };
             Card { info, thumb }
         })
@@ -67,7 +69,10 @@ pub fn collect(limit: usize) -> Vec<Card> {
 }
 
 /// 抓一张缩略图。失败、全黑、尺寸异常都返回 None。
-pub fn snapshot(hwnd: HWND) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
+///
+/// `scale` 是选择层窗口的 DPI 缩放系数（1.0 / 1.25 / 1.5 …）：输出尺寸贴着卡片
+/// 图区的物理像素算，避免位图在界面里被放大或二次缩放。
+pub fn snapshot(hwnd: HWND, scale: f32) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
     if hwnd.0.is_null() {
         return None;
     }
@@ -126,7 +131,10 @@ pub fn snapshot(hwnd: HWND) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
             if is_blank(src) {
                 None
             } else {
-                Some(downscale(src, w as u32, h as u32))
+                let scale = if scale.is_finite() { scale.clamp(1.0, 4.0) } else { 1.0 };
+                let box_w = (BOX_W * scale).round() as u32;
+                let box_h = (BOX_H * scale).round() as u32;
+                Some(resample_fit(src, w as u32, h as u32, box_w, box_h))
             }
         } else {
             None
@@ -156,26 +164,84 @@ fn is_blank(src: &[u8]) -> bool {
     true
 }
 
-/// 最近邻缩放。缩略图只有 320px 宽，双线性带来的收益肉眼不可见，
-/// 而最近邻是纯整数运算，一张 1600×1600 的图降到 320×180 约 1 ms。
-fn downscale(src: &[u8], sw: u32, sh: u32) -> SharedPixelBuffer<Rgba8Pixel> {
-    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(THUMB_W, THUMB_H);
+/// 等比缩放到图区内（只用区域平均缩小，不放大），保持源窗口原始宽高比。
+///
+/// 旧实现把任意窗口强行按 320×180 的横纵步长分别采样，竖长/宽扁窗口会被拉扁，
+/// 再用 image-fit: cover 又裁掉一圈；这里改为：
+/// 1. 取 `min(框宽/源宽, 框高/源高, 1.0)` 的统一比例 → 位图本身比例正确；
+/// 2. 缩小时每个目标像素取对应源像素块的平均值（盒式滤波），文字与 1px 边框
+///    不会像最近邻那样断笔、锯齿；
+/// 3. 源图比框还小时保留原像素数，由界面 contain 等比放大，不额外占内存。
+/// 界面侧用 contain 居中显示，空余处露出卡片深色底。
+fn resample_fit(
+    src: &[u8],
+    sw: u32,
+    sh: u32,
+    box_w: u32,
+    box_h: u32,
+) -> SharedPixelBuffer<Rgba8Pixel> {
+    let fit = (box_w as f32 / sw as f32)
+        .min(box_h as f32 / sh as f32)
+        .min(1.0);
+    let dw = ((sw as f32 * fit).round() as u32).clamp(1, sw);
+    let dh = ((sh as f32 * fit).round() as u32).clamp(1, sh);
+    let mut buf = SharedPixelBuffer::<Rgba8Pixel>::new(dw, dh);
     let dst = buf.make_mut_bytes();
-    let sx_step = (sw as f32 / THUMB_W as f32).max(1.0);
-    let sy_step = (sh as f32 / THUMB_H as f32).max(1.0);
-    for y in 0..THUMB_H {
-        let sy = ((y as f32 + 0.5) * sy_step) as u32;
-        let sy = sy.min(sh - 1);
-        let row = (sy * sw) as usize;
-        for x in 0..THUMB_W {
-            let sx = (((x as f32 + 0.5) * sx_step) as u32).min(sw - 1);
-            let so = (row + sx as usize) * 4;
-            let dof = ((y * THUMB_W + x) * 4) as usize;
-            // DIB 是 BGRA，Slint 要 RGBA
-            dst[dof] = src[so + 2];
-            dst[dof + 1] = src[so + 1];
-            dst[dof + 2] = src[so];
-            dst[dof + 3] = 0xFF;
+    let src_len = src.len();
+
+    // 原尺寸：逐像素换通道即可（DIB 是 BGRA，Slint 要 RGBA）
+    if dw == sw && dh == sh {
+        let n = (sw * sh) as usize;
+        for i in 0..n {
+            let p = i * 4;
+            dst[p] = src[p + 2];
+            dst[p + 1] = src[p + 1];
+            dst[p + 2] = src[p];
+            dst[p + 3] = 0xFF;
+        }
+        return buf;
+    }
+
+    let row_bytes = (sw as usize) * 4;
+    let swu = sw as usize;
+    let shu = sh as usize;
+    for y in 0..dh {
+        let y0 = (y as usize * shu / dh as usize).min(shu - 1);
+        let mut y1 = ((y as usize + 1) * shu / dh as usize).min(shu);
+        if y1 <= y0 {
+            y1 = y0 + 1;
+        }
+        for x in 0..dw {
+            let x0 = (x as usize * swu / dw as usize).min(swu - 1);
+            let mut x1 = ((x as usize + 1) * swu / dw as usize).min(swu);
+            if x1 <= x0 {
+                x1 = x0 + 1;
+            }
+            let (mut r, mut g, mut b, mut n) = (0u32, 0u32, 0u32, 0u32);
+            for sy in y0..y1 {
+                let base = sy * row_bytes;
+                for sx in x0..x1 {
+                    let o = base + sx * 4;
+                    if o + 3 >= src_len {
+                        continue;
+                    }
+                    b += src[o] as u32;
+                    g += src[o + 1] as u32;
+                    r += src[o + 2] as u32;
+                    n += 1;
+                }
+            }
+            let d = ((y as usize * dw as usize + x as usize) * 4) as usize;
+            if n == 0 {
+                dst[d] = 0;
+                dst[d + 1] = 0;
+                dst[d + 2] = 0;
+            } else {
+                dst[d] = (r / n) as u8;
+                dst[d + 1] = (g / n) as u8;
+                dst[d + 2] = (b / n) as u8;
+            }
+            dst[d + 3] = 0xFF;
         }
     }
     buf

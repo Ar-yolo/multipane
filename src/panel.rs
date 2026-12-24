@@ -35,11 +35,14 @@ pub(crate) const PICKER_PAGE_SIZE: usize = 6;
 
 /// 界面尺寸（逻辑像素）。必须与 ui/picker.slint 的 width / height 同步 ——
 /// 这里既用来算居中位置，也用来校正被系统压小的窗口。
-/// 宽 = 1000（卡片网格）+ 两侧各 16；高随当前页卡片行数变化：单行 372、两行 634。
+/// 宽 = 1000（卡片网格）+ 两侧各 16；高随当前页卡片行数变化：单行 372、两行 634（含底栏 48）。
 const PICKER_W: f32 = 1032.0;
 const PICKER_H_ONE_ROW: f32 = 372.0;
 /// 每多一行卡片（248 高 + 14 间距）窗口增加的高度。
 const PICKER_H_PER_ROW: f32 = 262.0;
+/// 底栏（34 高 + 上方 14 间距）占的高度：只有状态文本非空或多页需要翻页时才出现，
+/// 空闲时整行不参与布局，窗口少 48px（与 picker.slint 的 `has-footer ? 110 : 62` 同步）。
+const PICKER_FOOTER_H: f32 = 48.0;
 /// 选择层窗口外框圆角（逻辑像素）。与 ui/picker.slint 根 Rectangle 的
 /// `border-radius: 12px` 以及卡片圆角 12px 保持一致；物理半径按窗口 DPI 缩放。
 pub(crate) const PICKER_RADIUS: f32 = 12.0;
@@ -127,13 +130,19 @@ unsafe extern "system" fn picker_frame_proc(
 }
 
 /// 选择层逻辑高度：按当前页实际卡片数算行数（至少 1 行，空列表也不塌）。
-/// 与 picker.slint 的 `height: 110px + 262px * Math.max(1, (cards.length + 2) / 3)` 同步。
-fn picker_logical_height(st: &Rc<PickerState>) -> f32 {
+/// 与 picker.slint 的 `height: (has-footer ? 110 : 62) + 262 * rows` 同步：
+/// 底栏只在「状态文本非空」或「多页翻页」时存在，空闲时窗口少 48px。
+fn picker_logical_height(p: &PickerWindow, st: &Rc<PickerState>) -> f32 {
     let total = st.targets.borrow().len();
     let base = st.page.get().min(page_count_of(total) - 1) * PICKER_PAGE_SIZE;
     let on_page = total.saturating_sub(base).min(PICKER_PAGE_SIZE);
     let rows = on_page.div_ceil(3).max(1);
-    PICKER_H_ONE_ROW + (rows - 1) as f32 * PICKER_H_PER_ROW
+    let h = PICKER_H_ONE_ROW + (rows - 1) as f32 * PICKER_H_PER_ROW;
+    if !p.get_status().is_empty() || p.get_page_count() > 1 {
+        h
+    } else {
+        h - PICKER_FOOTER_H
+    }
 }
 
 /// "已摆过几个不同窗口"兜底收起的阈值。与旧版 FORMAL_ZONES 保持相同的节奏：
@@ -202,6 +211,9 @@ pub(crate) struct PickerState {
     watch_gen: Cell<u64>,
     /// 是否正有一次按需提权在等用户确认 UAC。等的时候再点别的提权窗口不重复拉起副本。
     pub(crate) elevating: Cell<bool>,
+    /// 本次选择层的 DPI 缩放系数（1.0 / 1.25 / 1.5…）。抓缩略图时按它把
+    /// 卡片图区（逻辑 304×188）换算成物理像素，保证位图与显示 1:1、不被放大发虚。
+    thumb_scale: Cell<f32>,
     /// 收起后的回调。常驻模式（[`PickerHost`]）用它摘掉窗口强引用，让 Slint/winit
     /// 连同原生窗口和渲染表面一起释放；自检入口不设，保持隐藏常驻。
     on_hide: RefCell<Option<Rc<dyn Fn()>>>,
@@ -223,6 +235,7 @@ impl PickerState {
             watch_alive: RefCell::new(Arc::new(AtomicBool::new(false))),
             watch_gen: Cell::new(0),
             elevating: Cell::new(false),
+            thumb_scale: Cell::new(1.0),
             on_hide: RefCell::new(None),
         }
     }
@@ -507,6 +520,16 @@ pub(crate) fn wire_picker(p: &PickerWindow, st: Rc<PickerState>) {
         .on_close_requested(|| slint::CloseRequestResponse::HideWindow);
 
     {
+        // 底栏（状态文本 / 多页翻页）出现或消失 → 窗口高度改变，原地向下伸缩保持顶部不动
+        let p_w = p.as_weak();
+        let st_c = st.clone();
+        p.on_footer_changed(move || {
+            if let Some(g) = p_w.upgrade() {
+                refit_picker_height(&g, &st_c);
+            }
+        });
+    }
+    {
         let p_w = p.as_weak();
         let st_c = st.clone();
         p.on_place(move |index, zone| {
@@ -686,7 +709,6 @@ pub(crate) fn picker_open(p: &PickerWindow, st: &Rc<PickerState>) {
     // 枚举**不截断**：超过一页（6 张）的窗口通过翻页查看，不再丢弃。
     let targets = picker::list_targets(usize::MAX);
     let total = targets.len();
-    let pages = page_count_of(total);
 
     // 区域按钮按当前显示器方向现场生成：横屏左/右、竖屏上/下，主屏副屏都有
     let actions = build_zone_actions();
@@ -709,21 +731,10 @@ pub(crate) fn picker_open(p: &PickerWindow, st: &Rc<PickerState>) {
     if total == 0 {
         p.set_status("没有可摆放的窗口：先把目标程序打开，再按热键".into());
         p.set_status_error(true);
-    } else if pages > 1 {
-        p.set_status(
-            format!(
-                "共 {total} 个窗口（{pages} 页），悬停卡片显示分屏区，翻页或数字键也可摆放，点右上角 × 关闭该窗口"
-            )
-            .into(),
-        );
-        p.set_status_error(false);
     } else {
-        p.set_status(
-            format!(
-                "共 {total} 个窗口，悬停卡片显示分屏区，点卡片=主屏全屏，点右上角 × 关闭该窗口"
-            )
-            .into(),
-        );
+        // 空闲时不写说明文案（操作规则统一收在右上角 ? 气泡里），底栏整行不出现；
+        // 出错/授权/已摆放等运行反馈仍会通过 set_status 临时把底栏顶出来。
+        p.set_status("".into());
         p.set_status_error(false);
     }
 
@@ -811,7 +822,7 @@ fn start_thumb_fill(p: &PickerWindow, st: &Rc<PickerState>) {
                 if info.iconic {
                     continue;
                 }
-                let thumb = picker::snapshot(info.hwnd);
+                let thumb = picker::snapshot(info.hwnd, st_c.thumb_scale.get());
                 cards.set_row_data(i, make_row(&info, thumb, false));
             }
         },
@@ -830,7 +841,7 @@ pub(crate) fn picker_hide(p: &PickerWindow, st: &Rc<PickerState>) {
     // 存活位置假之后线程下一拍自己退出，那条线程此时最多再跑一次 sleep。
     st.watch_alive.borrow().store(false, Ordering::Relaxed);
     let _ = p.hide();
-    // 缩略图占的是 320×180×4 ≈ 225 KB 一张，收起后立刻还回去
+    // 缩略图按 DPI 贴图区生成（约 0.23~0.51 MB 一张），收起后立刻还回去
     p.set_cards(ModelRc::new(VecModel::from(Vec::<PickerCard>::new())));
     *st.cards.borrow_mut() = None;
     st.targets.borrow_mut().clear();
@@ -969,7 +980,7 @@ fn picker_origin(p: &PickerWindow, st: &Rc<PickerState>, mon: &display::Monitor)
     // 放不下就退回主屏居中，宁可窗口"不在光标那块屏"，也别让它一半跑到屏幕外。
     let mut mon = mon.clone();
     let mut scale = (mon.dpi as f32 / 96.0).max(1.0);
-    let logical_h = picker_logical_height(st);
+    let logical_h = picker_logical_height(p, st);
     let mut ww = (PICKER_W * scale).round() as i32;
     let mut wh = (logical_h * scale).round() as i32;
     if ww > mon.work.right - mon.work.left || wh > mon.work.bottom - mon.work.top {
@@ -1004,7 +1015,7 @@ fn apply_picker_rect(p: &PickerWindow, st: &Rc<PickerState>, mon: &display::Moni
     // 把 WS_CAPTION 写回来，子类过滤之外这里再兜一层，避免首次显示闪一下标题条。
     strip_picker_frame(hwnd);
 
-    let logical_h = picker_logical_height(st);
+    let logical_h = picker_logical_height(p, st);
     let (x, y) = picker_origin(p, st, mon);
 
     // 尺寸校正：常驻实例里选择层窗口可能被系统压成最小窗口（实测 199×34，界面上
@@ -1013,6 +1024,7 @@ fn apply_picker_rect(p: &PickerWindow, st: &Rc<PickerState>, mon: &display::Moni
     let win = p.window();
     let cur = win.size();
     let sf = win.scale_factor();
+    st.thumb_scale.set(sf);
     let want_w = (PICKER_W * sf).round() as u32;
     let want_h = (logical_h * sf).round() as u32;
     if cur.width.abs_diff(want_w) > 2 || cur.height.abs_diff(want_h) > 2 {
@@ -1036,6 +1048,37 @@ fn apply_picker_rect(p: &PickerWindow, st: &Rc<PickerState>, mon: &display::Moni
     // 定位/改高之后按实际物理尺寸重设圆角区域：翻页改高、跨屏 DPI 变化、
     // 首次显示都走这里；60ms 重试会再补一次，避免 set_size 尚未生效时算错半径。
     apply_picker_region(hwnd);
+}
+
+/// 底栏出现/消失导致高度变化时的原地伸缩：只改高度、保持窗口顶部位置不动
+/// （不重新居中，避免错误/授权提示冒出时窗口上下乱跳）。宽度固定且水平居中，x 不变。
+fn refit_picker_height(p: &PickerWindow, st: &Rc<PickerState>) {
+    let logical_h = picker_logical_height(p, st);
+    let win = p.window();
+    let sf = win.scale_factor();
+    let want_h = (logical_h * sf).round() as u32;
+    if win.size().height.abs_diff(want_h) <= 2 {
+        return;
+    }
+    win.set_size(slint::LogicalSize::new(PICKER_W, logical_h));
+    let raw = st.hwnd.load(Ordering::Relaxed);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    apply_picker_region(hwnd);
+    // set_size 的生效可能晚一帧：60ms 后按实际窗口尺寸再补一次圆角区域
+    let p_w = p.as_weak();
+    let st_c = st.clone();
+    slint::Timer::single_shot(Duration::from_millis(60), move || {
+        if p_w.upgrade().is_some() {
+            let raw = st_c.hwnd.load(Ordering::Relaxed);
+            if raw != 0 {
+                let hwnd = HWND(raw as *mut core::ffi::c_void);
+                apply_picker_region(hwnd);
+            }
+        }
+    });
 }
 
 /// 给选择层窗口套圆角（Win32 窗口区域），让无边框窗口的四角真正圆起来。

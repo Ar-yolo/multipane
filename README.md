@@ -53,7 +53,7 @@ Multipane 是一款面向 Windows 10/11 的多屏小工具，只专注两件最�
 
 ## 安装
 
-1. 从 [Releases](https://github.com/Ar-yolo/multipane/releases) 下载 `Multipane-v1.3.0-win-x64.zip`。
+1. 从 [Releases](https://github.com/Ar-yolo/multipane/releases) 下载 `Multipane-v1.3.1-win-x64.zip`。
 2. 解压到任意目录，双击 `multipane.exe` 即可（免安装）。
 3. 程序未做代码签名，首次运行 Windows SmartScreen 可能提示「已保护你的电脑」，点「更多信息 → 仍要运行」即可。
 
