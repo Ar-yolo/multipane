@@ -24,6 +24,10 @@
 //    + 近白字 + 色点；字号按 16 / 13 / 12 / 11 四级排；动效只动
 //    opacity / background / border-color / y，时长 90~140ms，停下即无重绘。
 
+// 6. **卡片右上角 ×（关闭窗口）**：向该卡对应的顶层窗口发 WM_CLOSE（= 点窗口右上角 ×），
+//    不杀进程、不弹二次确认；关闭后卡片就地移除、其余卡片前移，选择层保持打开。
+//    浏览器窗口关的是整个窗口（一期不做标签页级关闭）。正常重绘常显低对比、悬停才变红。
+
 // 一张卡片的数据。thumb 为空时界面退化成"图标 + 标题"，
 // 对应 PrintWindow 抓不到画面的程序（Chrome/Electron/UWP/最小化窗口）。
 export struct PickerCard {
@@ -126,6 +130,8 @@ component Card inherits Rectangle {
     // 点卡片本体 = 默认动作（主屏全屏），不用非得去点区域按钮
     callback pick-default(index: int);
     callback hovered(index: int);
+    // 右上角 ×：关闭这张卡对应的窗口（Windows 语义 = 点窗口右上角 ×，浏览器即关整个窗口）
+    callback close(index: int);
     // 滚轮翻页：delta = -1 上一页 / +1 下一页
     callback scrolled(delta: int);
 
@@ -223,6 +229,52 @@ component Card inherits Rectangle {
                     height: 14px;
                     overflow: elide;
                     min-width: 0px;
+                }
+            }
+
+            // 关闭按钮：24×24 圆角 7，图标用两条 1.5px 圆头线画（不用字体字符「×」，
+            // 避免不同 DPI 下基线不齐）。常态透明底、叉压低对比；卡片激活提亮一档；
+            // 只有鼠标压在按钮上才出现红色（同 ZoneButton 的 alpha 层级做法：
+            // 悬停底 18% / 边 45% / 叉 #ffd7d8，按下底 40% / 边 100% / 叉白）。
+            // TouchArea 声明在卡片本体 ta 之后：命中优先，点 × 不会穿透成「点卡片=主屏全屏」。
+            Rectangle {
+                width: 24px;
+                height: 24px;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: !root.data.ready ? transparent
+                    : close-ta.pressed ? #f05a5f
+                    : close-ta.has-hover ? #f05a5f.transparentize(0.55)
+                    : transparent;
+                background: !root.data.ready ? transparent
+                    : close-ta.pressed ? #f05a5f.transparentize(0.60)
+                    : close-ta.has-hover ? #f05a5f.transparentize(0.82)
+                    : transparent;
+                animate background { duration: 90ms; easing: ease-out; }
+                animate border-color { duration: 90ms; easing: ease-out; }
+
+                Path {
+                    x: 6px;
+                    y: 6px;
+                    width: 12px;
+                    height: 12px;
+                    viewbox-width: 12;
+                    viewbox-height: 12;
+                    commands: "M 1.6 1.6 L 10.4 10.4 M 10.4 1.6 L 1.6 10.4";
+                    stroke: !root.data.ready ? #39424f
+                        : close-ta.pressed ? #ffffff
+                        : close-ta.has-hover ? #ffd7d8
+                        : root.active ? #8591a3
+                        : #5b6675;
+                    stroke-width: 1.5px;
+                }
+
+                close-ta := TouchArea {
+                    enabled: root.data.ready;
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.close(root.index);
+                    }
                 }
             }
         }
@@ -398,6 +450,8 @@ export component PickerWindow inherits Window {
     callback place(index: int, zone: int);
     // 点卡片本体：zone 固定为主屏全屏
     callback pick_default(index: int);
+    // 点卡片右上角 ×：index 与 place 一样是**页内下标**，Rust 侧入口再换算全量下标
+    callback close_card(index: int);
     callback cancel();
     // 翻页：delta = -1 上一页 / +1 下一页
     callback page_step(delta: int);
@@ -455,7 +509,7 @@ export component PickerWindow inherits Window {
                 }
                 Rectangle { horizontal-stretch: 1; }
                 Text {
-                    text: "悬停卡片显示分屏区 · 点卡片 = 主屏全屏 · 数字键 = 区域 · ←/→ 翻页 · 点外面或 " + root.hotkey-label + " 收起";
+                    text: "悬停卡片显示分屏区 · 点卡片 = 主屏全屏 · 数字键 = 区域 · ←/→ 翻页 · × = 关闭";
                     color: #7e8897;
                     font-size: 12px;
                     vertical-alignment: center;
@@ -517,6 +571,9 @@ export component PickerWindow inherits Window {
                             }
                             pick-default(i) => {
                                 root.pick_default(i);
+                            }
+                            close(i) => {
+                                root.close_card(i);
                             }
                             scrolled(d) => {
                                 root.page_step(d);

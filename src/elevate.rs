@@ -1,9 +1,9 @@
 // 按需提权：主程序全程保持普通权限；只有当用户点了提权窗口（如 argus-admin.exe）
 // 的分屏区域时，才用 ShellExecuteW("runas") 拉起**自身的高权限副本**去执行摆放。
 //
-// 副本只干一件事、只认三个参数（窗口句柄 + 屏序号 + 槽位），校验目标后摆完即退，
-// 不常驻、不监听、不接受任意坐标。主程序用进程退出码拿结果：
-//   0 = 已摆好 / 2 = 摆放失败 / 3 = 参数或目标窗口校验失败
+// 副本只干一件事、只认固定参数（窗口句柄 + 屏序号 + 槽位，或关闭只要窗口句柄），
+// 校验目标后干完即退，不常驻、不监听、不接受任意坐标。主程序用进程退出码拿结果：
+//   0 = 已摆好 / 已发出关闭请求 / 2 = 操作失败 / 3 = 参数或目标窗口校验失败
 //
 // 为什么不做常驻提权（计划任务 schtasks /RL HIGHEST）：本工具平时只轮播壁纸和分屏，
 // 没理由整个生命周期都挂最高权限；按需提权的代价只是每次动提权窗口时确认一次 UAC。
@@ -25,24 +25,23 @@ use crate::{display, layout, screen, window};
 /// 一次按需提权操作的结果。
 pub enum Outcome {
     Ok,
-    #[allow(dead_code)]
     Cancelled,
     Failed(String),
 }
 
-/// 主程序（UI 线程之外的线程）调用：拉起隐藏的高权限副本摆放窗口，等它退出后返回结果。
+/// 拉起隐藏的高权限副本执行 `params`，等它退出后返回退出码。
+/// UAC 被拒绝 / 启动失败 / 超时返回 `Err(Outcome)`，正常退出返回 `Ok(退出码)`。
 ///
-/// 放到独立线程是为了不卡住 Slint 事件循环：UAC 弹窗要等用户点，期间选择层
+/// 放到独立线程调用是为了不卡住 Slint 事件循环：UAC 弹窗要等用户点，期间选择层
 /// 仍应保持重绘与「点外面收起」可用。
-pub fn place_via_uac(hwnd_raw: isize, monitor: usize, slot: &str) -> Outcome {
+fn run_elevated_child(params: &str) -> Result<u32, Outcome> {
     let exe = match std::env::current_exe() {
         Ok(p) => p,
-        Err(e) => return Outcome::Failed(format!("取不到自身路径：{e}")),
+        Err(e) => return Err(Outcome::Failed(format!("取不到自身路径：{e}"))),
     };
-    let params = format!("--elevated-place {hwnd_raw} {monitor} {slot}");
     let file_h = HSTRING::from(exe.as_os_str());
     let verb_h = HSTRING::from("runas");
-    let params_h = HSTRING::from(params.as_str());
+    let params_h = HSTRING::from(params);
 
     let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -60,33 +59,59 @@ pub fn place_via_uac(hwnd_raw: isize, monitor: usize, slot: &str) -> Outcome {
         let code = unsafe { GetLastError() };
         let hres = e.code().0 as u32;
         if code == ERROR_CANCELLED || hres == 0x8007_04C7 {
-            return Outcome::Cancelled;
+            return Err(Outcome::Cancelled);
         }
-        return Outcome::Failed(format!("无法启动管理员授权（错误 {}）", code.0));
+        return Err(Outcome::Failed(format!("无法启动管理员授权（错误 {}）", code.0)));
     }
 
     let proc = info.hProcess;
     if proc.is_invalid() {
-        return Outcome::Failed("系统没有返回管理员副本的进程句柄".into());
+        return Err(Outcome::Failed("系统没有返回管理员副本的进程句柄".into()));
     }
     unsafe {
-        // 副本只做一次 SetWindowPos，正常情况下几十毫秒就退出；15 秒只是防卡死
+        // 副本只做一次操作，正常情况下几十毫秒就退出；15 秒只是防卡死
         let waited = WaitForSingleObject(proc, 15_000);
         let mut code = 0u32;
         let got = GetExitCodeProcess(proc, &mut code).is_ok();
         let _ = CloseHandle(proc);
         if waited.0 != 0 {
-            return Outcome::Failed("等待管理员操作超时".into());
+            return Err(Outcome::Failed("等待管理员操作超时".into()));
         }
         if !got {
-            return Outcome::Failed("读不到管理员操作结果".into());
+            return Err(Outcome::Failed("读不到管理员操作结果".into()));
         }
-        match code {
-            0 => Outcome::Ok,
-            2 => Outcome::Failed("管理员副本摆放失败（目标窗口拒绝移动或已关闭）".into()),
-            3 => Outcome::Failed("管理员副本校验目标窗口失败（窗口可能已关闭）".into()),
-            n => Outcome::Failed(format!("管理员副本异常退出（代码 {n}）")),
-        }
+        Ok(code)
+    }
+}
+
+/// 主程序（UI 线程之外的线程）调用：拉起隐藏的高权限副本摆放窗口，等它退出后返回结果。
+pub fn place_via_uac(hwnd_raw: isize, monitor: usize, slot: &str) -> Outcome {
+    let params = format!("--elevated-place {hwnd_raw} {monitor} {slot}");
+    let code = match run_elevated_child(&params) {
+        Ok(c) => c,
+        Err(o) => return o,
+    };
+    match code {
+        0 => Outcome::Ok,
+        2 => Outcome::Failed("管理员副本摆放失败（目标窗口拒绝移动或已关闭）".into()),
+        3 => Outcome::Failed("管理员副本校验目标窗口失败（窗口可能已关闭）".into()),
+        n => Outcome::Failed(format!("管理员副本异常退出（代码 {n}）")),
+    }
+}
+
+/// 主程序（UI 线程之外的线程）调用：拉起高权限副本向提权窗口发 `WM_CLOSE`。
+/// 普通权限进程直接 `PostMessage` 会被 UIPI 拦成 ACCESS_DENIED，只能这样按需提权。
+pub fn close_via_uac(hwnd_raw: isize) -> Outcome {
+    let params = format!("--elevated-close {hwnd_raw}");
+    let code = match run_elevated_child(&params) {
+        Ok(c) => c,
+        Err(o) => return o,
+    };
+    match code {
+        0 => Outcome::Ok,
+        2 => Outcome::Failed("管理员副本关闭窗口失败（目标窗口拒绝关闭）".into()),
+        3 => Outcome::Failed("管理员副本校验目标窗口失败（窗口可能已关闭）".into()),
+        n => Outcome::Failed(format!("管理员副本异常退出（代码 {n}）")),
     }
 }
 
@@ -120,6 +145,23 @@ pub fn run_helper(args: &[String]) -> i32 {
     let zone = layout::zone(mon.work, slot);
     match window::place(&info, zone, slot == layout::Slot::Full, mon.dpi) {
         Ok(_) => 0,
+        Err(_) => 2,
+    }
+}
+
+/// 高权限副本入口：`--elevated-close <hwnd>`。校验目标同样是「别人的、可见的、
+/// 带标题栏的顶层应用窗口」，然后向它发一条 `WM_CLOSE` 就退出。
+/// 退出码：0 = 请求已发出 / 2 = 发送失败 / 3 = 参数或目标窗口校验失败。
+pub fn run_close_helper(args: &[String]) -> i32 {
+    let Some(hwnd_raw) = args.first().and_then(|s| s.parse::<isize>().ok()) else {
+        return 3;
+    };
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    if window::inspect(hwnd).is_none() {
+        return 3;
+    }
+    match window::request_close(hwnd) {
+        Ok(()) => 0,
         Err(_) => 2,
     }
 }

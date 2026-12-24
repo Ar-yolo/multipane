@@ -31,9 +31,10 @@ Multipane does two things, and tries to do them well:
 | Wallpaper master switch | Turn off rotation, thumbnail clicks, tray "next", lock-screen sync; leaves the current wallpaper untouched |
 | Folder & thumbnails | Custom folder, optional recursive scan, virtualized thumbnail grid that reflows with window width |
 | Window picker | `Ctrl+Alt+Space`; live thumbnails; hover a card to reveal per-monitor zone buttons (full / two halves); click the card body for main-screen full screen |
+| Close from card | The **×** at a card's top-right asks that window to close (same as clicking its own ×): browsers close the whole window, multi-window apps close just that window; the card is removed and the picker stays open; elevated windows use the on-demand helper |
 | Pagination | 6 cards per page, pages for more windows, never drops a window |
 | Auto-dismiss | Closes after zones are covered or three distinct windows were placed; click outside / `Esc` / hotkey also closes |
-| On-demand elevation | Elevated target windows trigger one UAC prompt; a helper copy places the window while the main process stays non-elevated |
+| On-demand elevation | Elevated target windows trigger one UAC prompt; a helper copy places or closes the window while the main process stays non-elevated |
 | Custom hotkey | Change it in settings; conflict detection suggests a free combo and keeps the old hotkey working |
 | Tray, autostart, persistence | Self-drawn tray menu, HKCU `Run` autostart with `--silent`, atomic `%AppData%\Multipane\config.json` |
 
@@ -43,7 +44,7 @@ Multipane does two things, and tries to do them well:
 
 ## Install
 
-1. Download `Multipane-v1.0.0-win-x64.zip` from [Releases](https://github.com/Ar-yolo/multipane/releases).
+1. Download `Multipane-v1.1.0-win-x64.zip` from [Releases](https://github.com/Ar-yolo/multipane/releases).
 2. Extract anywhere and run `multipane.exe` (portable, no installer).
 3. The binary is not code-signed; if SmartScreen appears, choose **More info → Run anyway**.
 

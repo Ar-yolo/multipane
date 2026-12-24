@@ -12,7 +12,7 @@
 //    按需拉起一个高权限副本去摆（见 elevate.rs）；本模块只在副本里放行。
 
 use crate::display;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::UI::HiDpi::{
     AreDpiAwarenessContextsEqual, GetDpiForSystem, GetWindowDpiAwarenessContext,
@@ -31,9 +31,9 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetAncestor, GetClassNameW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, IsZoomed, SetForegroundWindow, SetWindowPos, ShowWindow, GA_ROOT,
-    GWL_EXSTYLE, GWL_STYLE, SW_MAXIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER,
-    WINDOWPLACEMENT, WS_CAPTION, WS_EX_TOOLWINDOW,
+    IsWindowVisible, IsZoomed, PostMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    GA_ROOT, GWL_EXSTYLE, GWL_STYLE, SW_MAXIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER,
+    WINDOWPLACEMENT, WM_CLOSE, WS_CAPTION, WS_EX_TOOLWINDOW,
 };
 use windows::core::PWSTR;
 
@@ -682,6 +682,29 @@ pub fn is_zoomed(hwnd: HWND) -> bool {
 /// 直接拿旧句柄去 SetWindowPos 会失败在系统层，先自己判一次能给出更准确的提示。
 pub fn alive(hwnd: HWND) -> bool {
     unsafe { IsWindow(Some(hwnd)).as_bool() }
+}
+
+/// 请求关闭窗口：发一条 `WM_CLOSE`，等价于点窗口右上角 ×。
+///
+/// 用 `PostMessage` 而不是 `SendMessage`：目标处理关闭可能要弹「是否保存」模态框，
+/// 同步等待会把选择层的 UI 线程一起卡住。是否真的退出交给应用决定 ——
+/// 这里**绝不** `TerminateProcess` / 结束进程树（强杀资源管理器会连任务栏一起没，
+/// 有未保存内容的应用也会直接丢数据）。
+///
+/// 普通权限进程对提权窗口调用会被 UIPI 拒绝（返回 ACCESS_DENIED），调用方应先判
+/// `WinInfo::elevated` 走按需提权副本（`elevate::close_via_uac`）。
+pub fn request_close(hwnd: HWND) -> Result<(), String> {
+    unsafe {
+        PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0))
+            .map_err(|e| format!("发送关闭请求失败（错误 {}）", e.code().0 as u32))
+    }
+}
+
+/// 关闭是否已经生效：窗口已销毁，或已隐藏（关闭时最小化到托盘的程序会隐藏窗口）。
+/// 只认窗口可见性，不看进程是否退出 —— 多窗口程序（资源管理器、Office）关掉一张
+/// 窗口后进程本来就还在。
+pub fn close_finished(hwnd: HWND) -> bool {
+    unsafe { !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() }
 }
 
 /// 把窗口叫到前台。

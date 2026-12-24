@@ -67,6 +67,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let code = elevate::run_helper(&args[1..]);
             std::process::exit(code);
         }
+        // 按需提权的关闭副本：只认「窗口句柄」一个参数，校验目标后发 WM_CLOSE 即退。
+        Some("--elevated-close") => {
+            let code = elevate::run_close_helper(&args[1..]);
+            std::process::exit(code);
+        }
         Some("--gen-assets") => {
             gen_assets()?;
             return Ok(());
@@ -550,6 +555,361 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let verdict = first.is_ok() && r.is_err() && h.held() && n >= 1 && r2.is_ok();
             println!("VERDICT {}", if verdict { "PASS" } else { "FAIL" });
+            return Ok(());
+        }
+        Some("--e2e-close") => {
+            // 卡片关闭自检：起一个一次性的演示窗口（PowerShell WinForms，独立进程）→
+            // 打开选择层 → 点它卡片右上角 × → 确认窗口消失、卡片被移除、总数与状态栏同步。
+            // 只操作自己起的演示窗口，不碰用户已打开的其它程序。
+            use std::os::windows::process::CommandExt;
+            screen::make_dpi_aware();
+            const DEMO_TITLE: &str = "Multipane关闭自检";
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let script = format!(
+                "Add-Type -AssemblyName System.Windows.Forms; \
+                 $f = New-Object System.Windows.Forms.Form; \
+                 $f.Text = '{DEMO_TITLE}'; \
+                 $f.StartPosition = 'Manual'; \
+                 $f.Location = New-Object System.Drawing.Point(120, 120); \
+                 $f.Width = 380; $f.Height = 240; \
+                 $null = $f.ShowDialog()"
+            );
+            let mut demo = match std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-STA", "-Command", script.as_str()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    println!("FAIL: 启动演示窗口失败: {e}");
+                    println!("VERDICT FAIL");
+                    return Ok(());
+                }
+            };
+            let mut ready = false;
+            for _ in 0..60 {
+                std::thread::sleep(Duration::from_millis(150));
+                if window::list().iter().any(|w| w.title == DEMO_TITLE) {
+                    ready = true;
+                    break;
+                }
+            }
+            println!("演示窗口就绪={ready}");
+            if !ready {
+                let _ = demo.kill();
+                let _ = demo.wait();
+                println!("VERDICT FAIL");
+                return Ok(());
+            }
+
+            let p = PickerWindow::new()?;
+            let st = Rc::new(panel::PickerState::new());
+            panel::wire_picker(&p, st.clone());
+            HOTKEY_LABEL.with(|h| *h.borrow_mut() = "Ctrl+Alt+Space".into());
+            panel::picker_open(&p, &st);
+
+            let phase = Rc::new(Cell::new(0u32)); // 0 = 找卡，1 = 等关闭结果
+            let tick = Rc::new(Cell::new(0u32));
+            let total_before = Rc::new(Cell::new(0i32));
+            let cards_before = Rc::new(Cell::new(0usize));
+            let timer = Rc::new(slint::Timer::default());
+            let p_w = p.as_weak();
+            let st_c = st.clone();
+            {
+                let timer_c = timer.clone();
+                let phase_c = phase.clone();
+                let tick_c = tick.clone();
+                let total_c = total_before.clone();
+                let cards_c = cards_before.clone();
+                let mut demo_c = demo;
+                timer.start(
+                    slint::TimerMode::Repeated,
+                    Duration::from_millis(250),
+                    move || {
+                        let Some(g) = p_w.upgrade() else {
+                            timer_c.stop();
+                            let _ = slint::quit_event_loop();
+                            return;
+                        };
+                        match phase_c.get() {
+                            0 => {
+                                let cards = g.get_cards();
+                                let found = (0..cards.row_count()).find_map(|i| {
+                                    cards
+                                        .row_data(i)
+                                        .filter(|c| c.title == DEMO_TITLE)
+                                        .map(|_| i as i32)
+                                });
+                                if let Some(i) = found {
+                                    total_c.set(g.get_total_windows());
+                                    cards_c.set(cards.row_count());
+                                    println!(
+                                        "定位到演示卡片 idx={i}（当前页 {} 张 / 共 {} 个窗口），触发 ×",
+                                        cards.row_count(),
+                                        g.get_total_windows()
+                                    );
+                                    g.invoke_close_card(i);
+                                    phase_c.set(1);
+                                } else {
+                                    let t = tick_c.get();
+                                    if t >= 5 {
+                                        println!("FAIL: 选择层里没找到演示窗口卡片");
+                                        println!("VERDICT FAIL");
+                                        let _ = demo_c.kill();
+                                        timer_c.stop();
+                                        let _ = slint::quit_event_loop();
+                                        return;
+                                    }
+                                    tick_c.set(t + 1);
+                                    g.invoke_page_step(1);
+                                }
+                            }
+                            _ => {
+                                let t = tick_c.get();
+                                tick_c.set(t + 1);
+                                // 复核节奏 200+350+400=950ms，1.5s 后取结果
+                                if t < 6 {
+                                    return;
+                                }
+                                let window_gone = !window::list().iter().any(|w| w.title == DEMO_TITLE);
+                                let cards_now = g.get_cards().row_count();
+                                let total_now = g.get_total_windows();
+                                let status = g.get_status().to_string();
+                                let exited = matches!(demo_c.try_wait(), Ok(Some(_)));
+                                let pass = window_gone
+                                    && cards_now == cards_c.get() - 1
+                                    && total_now == total_c.get() - 1
+                                    && status.contains("已关闭")
+                                    && exited;
+                                println!(
+                                    "演示窗口消失={window_gone} 进程退出={exited} 卡片 {}→{} 总数 {}→{} 状态=「{}」",
+                                    cards_c.get(),
+                                    cards_now,
+                                    total_c.get(),
+                                    total_now,
+                                    status
+                                );
+                                println!("VERDICT {}", if pass { "PASS" } else { "FAIL" });
+                                let _ = demo_c.kill();
+                                panel::picker_hide(&g, &st_c);
+                                timer_c.stop();
+                                let _ = slint::quit_event_loop();
+                            }
+                        }
+                    },
+                );
+            }
+            let _ = slint::run_event_loop_until_quit()?;
+            return Ok(());
+        }
+        Some("--e2e-close-elevated") => {
+            // 提权窗口关闭自检：用管理员身份起系统自带的字符映射表（charmap.exe）当演示窗口 →
+            // ① 先确认普通权限直接 PostMessage 关不掉（UIPI 静默丢弃，窗口仍在）
+            // ② 再走选择层 ×：经 --elevated-close 高权限副本关闭，卡片与总数同步移除。
+            // 只操作自己起的演示窗口，不碰用户已打开的程序。
+            // 注意：开着 UAC 提示的机器上，启动演示窗口与副本时会弹授权确认，需要点"是"。
+            use windows::Win32::Foundation::{CloseHandle, GetLastError};
+            use windows::Win32::System::Threading::{GetProcessId, WaitForSingleObject};
+            use windows::Win32::UI::Shell::{
+                SEE_MASK_NOCLOSEPROCESS, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
+            use windows::core::{HSTRING, PCWSTR};
+
+            fn shell_runas(
+                exe: &str,
+                params: &str,
+                show: bool,
+            ) -> Result<(windows::Win32::Foundation::HANDLE, u32), String> {
+                let file_h = HSTRING::from(exe);
+                let verb_h = HSTRING::from("runas");
+                let params_h = HSTRING::from(params);
+                let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+                info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+                info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+                info.lpVerb = PCWSTR(verb_h.as_ptr());
+                info.lpFile = PCWSTR(file_h.as_ptr());
+                if !params.is_empty() {
+                    info.lpParameters = PCWSTR(params_h.as_ptr());
+                }
+                info.lpDirectory = PCWSTR::null();
+                info.nShow = if show { SW_SHOWNORMAL.0 } else { SW_HIDE.0 };
+                if let Err(e) = unsafe { ShellExecuteExW(&mut info) } {
+                    let code = unsafe { GetLastError() };
+                    return Err(format!("runas 启动失败（错误 {} / {}）", code.0, e.code().0));
+                }
+                let proc = info.hProcess;
+                if proc.is_invalid() {
+                    return Err("系统没有返回进程句柄".into());
+                }
+                let pid = unsafe { GetProcessId(proc) };
+                Ok((proc, pid))
+            }
+
+            screen::make_dpi_aware();
+            let sysroot = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+            let charmap = format!("{sysroot}\\System32\\charmap.exe");
+            let (demo_proc, demo_pid) = match shell_runas(&charmap, "", true) {
+                Ok(v) => v,
+                Err(e) => {
+                    println!("FAIL: 起提权演示窗口失败: {e}");
+                    println!("VERDICT FAIL");
+                    return Ok(());
+                }
+            };
+            println!("提权演示进程 pid={demo_pid}");
+            let mut found = None;
+            for _ in 0..80 {
+                std::thread::sleep(Duration::from_millis(150));
+                if let Some(w) = window::list().into_iter().find(|w| w.pid == demo_pid) {
+                    found = Some(w);
+                    break;
+                }
+            }
+            let Some(tw) = found else {
+                println!("FAIL: 没等到提权演示窗口出现");
+                println!("VERDICT FAIL");
+                let _ = shell_runas(
+                    &format!("{sysroot}\\System32\\taskkill.exe"),
+                    &format!("/PID {demo_pid} /F"),
+                    false,
+                );
+                unsafe { let _ = CloseHandle(demo_proc); }
+                return Ok(());
+            };
+            println!(
+                "演示窗口「{}」exe={} elevated={}",
+                tw.title, tw.exe, tw.elevated
+            );
+            if !tw.elevated {
+                println!("FAIL: 演示窗口没有处于提权状态，测试前提不成立");
+                println!("VERDICT FAIL");
+                let _ = shell_runas(
+                    &format!("{sysroot}\\System32\\taskkill.exe"),
+                    &format!("/PID {demo_pid} /F"),
+                    false,
+                );
+                unsafe { let _ = CloseHandle(demo_proc); }
+                return Ok(());
+            }
+
+            // ① 普通权限直发：WM_CLOSE 被 UIPI 静默丢弃（调用可能返回成功但窗口不消失）
+            let direct_ok = window::request_close(tw.hwnd).is_ok();
+            std::thread::sleep(Duration::from_millis(600));
+            let survives = window::alive(tw.hwnd) && !window::close_finished(tw.hwnd);
+            println!("普通权限直发 WM_CLOSE：调用返回ok={direct_ok}，600ms 后窗口仍在={survives}");
+
+            // ② 走选择层 × → --elevated-close 高权限副本
+            let p = PickerWindow::new()?;
+            let st = Rc::new(panel::PickerState::new());
+            panel::wire_picker(&p, st.clone());
+            HOTKEY_LABEL.with(|h| *h.borrow_mut() = "Ctrl+Alt+Space".into());
+            panel::picker_open(&p, &st);
+
+            let phase = Rc::new(Cell::new(0u32)); // 0 = 找卡，1 = 等关闭结果
+            let tick = Rc::new(Cell::new(0u32));
+            let total_before = Rc::new(Cell::new(0i32));
+            let cards_before = Rc::new(Cell::new(0usize));
+            let title_c = tw.title.clone();
+            let timer = Rc::new(slint::Timer::default());
+            let p_w = p.as_weak();
+            let st_c = st.clone();
+            {
+                let timer_c = timer.clone();
+                let phase_c = phase.clone();
+                let tick_c = tick.clone();
+                let total_c = total_before.clone();
+                let cards_c = cards_before.clone();
+                timer.start(
+                    slint::TimerMode::Repeated,
+                    Duration::from_millis(250),
+                    move || {
+                        let Some(g) = p_w.upgrade() else {
+                            timer_c.stop();
+                            let _ = slint::quit_event_loop();
+                            return;
+                        };
+                        match phase_c.get() {
+                            0 => {
+                                let cards = g.get_cards();
+                                let found = (0..cards.row_count()).find_map(|i| {
+                                    cards
+                                        .row_data(i)
+                                        .filter(|c| c.title == title_c)
+                                        .map(|_| i as i32)
+                                });
+                                if let Some(i) = found {
+                                    total_c.set(g.get_total_windows());
+                                    cards_c.set(cards.row_count());
+                                    println!(
+                                        "定位到提权演示卡片 idx={i}（当前页 {} 张 / 共 {} 个窗口），触发 ×",
+                                        cards.row_count(),
+                                        g.get_total_windows()
+                                    );
+                                    g.invoke_close_card(i);
+                                    phase_c.set(1);
+                                } else {
+                                    let t = tick_c.get();
+                                    if t >= 5 {
+                                        println!("FAIL: 选择层里没找到提权演示窗口卡片");
+                                        println!("VERDICT FAIL");
+                                        timer_c.stop();
+                                        let _ = slint::quit_event_loop();
+                                        return;
+                                    }
+                                    tick_c.set(t + 1);
+                                    g.invoke_page_step(1);
+                                }
+                            }
+                            _ => {
+                                let t = tick_c.get();
+                                tick_c.set(t + 1);
+                                // 授权副本启动 + 200+350+400ms 复核，留到 6s 上限
+                                if t < 24 && !g.get_status().contains("已关闭") {
+                                    return;
+                                }
+                                let window_gone =
+                                    !window::list().iter().any(|w| w.pid == demo_pid);
+                                let cards_now = g.get_cards().row_count();
+                                let total_now = g.get_total_windows();
+                                let status = g.get_status().to_string();
+                                let status_err = g.get_status_error();
+                                let exited = unsafe { WaitForSingleObject(demo_proc, 0).0 == 0 };
+                                let pass = window_gone
+                                    && exited
+                                    && survives
+                                    && cards_now == cards_c.get() - 1
+                                    && total_now == total_c.get() - 1
+                                    && status.contains("已关闭")
+                                    && !status_err;
+                                println!(
+                                    "窗口消失={window_gone} 进程退出={exited} 卡片 {}→{} 总数 {}→{} 错误态={status_err} 状态=「{}」",
+                                    cards_c.get(),
+                                    cards_now,
+                                    total_c.get(),
+                                    total_now,
+                                    status
+                                );
+                                println!("VERDICT {}", if pass { "PASS" } else { "FAIL" });
+                                if !exited {
+                                    let _ = shell_runas(
+                                        &format!("{sysroot}\\System32\\taskkill.exe"),
+                                        &format!("/PID {demo_pid} /F"),
+                                        false,
+                                    );
+                                }
+                                unsafe { let _ = CloseHandle(demo_proc); }
+                                panel::picker_hide(&g, &st_c);
+                                timer_c.stop();
+                                let _ = slint::quit_event_loop();
+                            }
+                        }
+                    },
+                );
+            }
+            let _ = slint::run_event_loop_until_quit()?;
             return Ok(());
         }
         Some("--e2e-hover") => {

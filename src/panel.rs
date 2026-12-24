@@ -188,6 +188,9 @@ pub(crate) struct PickerState {
     /// 分帧填缩略图的节拍器。收起 / 重开都要先 stop：
     /// 上一轮的 tick 往已经清空的 model 里写会越界。
     fill: slint::Timer,
+    /// 当前页的卡片模型。留着这份引用是为了「关掉一张卡」时能就地 `remove` 那一行，
+    /// 其余卡片的缩略图不丢不重抓；翻页 / 重渲染时整体替换，收起时置空。
+    cards: RefCell<Option<Rc<VecModel<PickerCard>>>>,
     /// 点外部关闭的轮询线程的存活开关。收起时置 false，线程下一拍自行退出。
     ///
     /// 为什么不用 Slint 的 `Timer`：实测（v0.4.3 同界面无轮询 = 0 CPU，v0.4.4
@@ -216,6 +219,7 @@ impl PickerState {
             placed: RefCell::new(Vec::new()),
             session: Cell::new(0),
             fill: slint::Timer::default(),
+            cards: RefCell::new(None),
             watch_alive: RefCell::new(Arc::new(AtomicBool::new(false))),
             watch_gen: Cell::new(0),
             elevating: Cell::new(false),
@@ -361,6 +365,11 @@ thread_local! {
     /// 参数：(会话代际号, 卡片下标, 区域号, 副本结果)。和上面同理：线程里只传 Send 的
     /// 原始数据，Slint 组件与 Rc 状态只活在 UI 线程的闭包中。
     static ELEV_DONE: RefCell<Option<Rc<dyn Fn(u64, usize, i32, elevate::Outcome)>>> =
+        const { RefCell::new(None) };
+    /// 「关闭」动作的按需提权副本在后台线程跑完后，把结果投递回 UI 线程执行这里注册的回调。
+    /// 参数：(会话代际号, 卡片全量下标, 副本结果)。与 ELEV_DONE 分开是因为收尾逻辑不同：
+    /// 摆放要记账/判自动收起，关闭要发请求并复核窗口是否真的没了。
+    static CLOSE_DONE: RefCell<Option<Rc<dyn Fn(u64, usize, elevate::Outcome)>>> =
         const { RefCell::new(None) };
 }
 
@@ -528,6 +537,20 @@ pub(crate) fn wire_picker(p: &PickerWindow, st: Rc<PickerState>) {
         });
     }
     {
+        // 卡片右上角 ×：关闭这张卡对应的窗口。与 place 一样传进来的是页内下标，
+        // 在 picker_close 入口换算成全量下标。
+        let p_w = p.as_weak();
+        let st_c = st.clone();
+        p.on_close_card(move |index| {
+            if !st_c.open.get() {
+                return;
+            }
+            if let Some(g) = p_w.upgrade() {
+                picker_close(&g, &st_c, index.max(0) as usize);
+            }
+        });
+    }
+    {
         // 翻页：只换当前页的卡片切片并重抓缩略图，全量 targets 与已分配进度不动。
         let p_w = p.as_weak();
         let st_c = st.clone();
@@ -585,6 +608,25 @@ pub(crate) fn wire_picker(p: &PickerWindow, st: Rc<PickerState>) {
             ));
         });
     }
+    {
+        // 关闭动作的按需提权结果，同样经 thread_local 回到 UI 线程
+        let p_w = p.as_weak();
+        let st_c = st.clone();
+        CLOSE_DONE.with(|f| {
+            *f.borrow_mut() = Some(Rc::new(move |sess: u64, idx: usize, res: elevate::Outcome| {
+                // 上一轮的迟到结果不作数（新一轮的 elevating 标志不能被它清掉）
+                if st_c.session.get() != sess {
+                    return;
+                }
+                st_c.elevating.set(false);
+                if !st_c.open.get() {
+                    return;
+                }
+                let Some(g) = p_w.upgrade() else { return };
+                finish_close_elevated(&g, &st_c, idx, res);
+            }));
+        });
+    }
 }
 
 /// 唤起 / 收起。热键按一次开，再按一次关。
@@ -622,7 +664,9 @@ fn render_page(p: &PickerWindow, st: &Rc<PickerState>) {
 
     // 先停掉上一页可能还在跑的抓图节拍器，再换模型，避免旧回调往新模型越界写
     st.fill.stop();
-    p.set_cards(ModelRc::new(VecModel::from(rows)));
+    let model = Rc::new(VecModel::from(rows));
+    p.set_cards(model.clone().into());
+    *st.cards.borrow_mut() = Some(model);
     p.set_selected(0);
     p.set_page(page as i32);
     p.set_page_count(pages as i32);
@@ -667,13 +711,18 @@ pub(crate) fn picker_open(p: &PickerWindow, st: &Rc<PickerState>) {
         p.set_status_error(true);
     } else if pages > 1 {
         p.set_status(
-            format!("共 {total} 个窗口（{pages} 页），悬停卡片显示分屏区，翻页或数字键也可摆放")
-                .into(),
+            format!(
+                "共 {total} 个窗口（{pages} 页），悬停卡片显示分屏区，翻页或数字键也可摆放，点右上角 × 关闭该窗口"
+            )
+            .into(),
         );
         p.set_status_error(false);
     } else {
         p.set_status(
-            format!("共 {total} 个窗口，悬停卡片显示分屏区，点卡片=主屏全屏").into(),
+            format!(
+                "共 {total} 个窗口，悬停卡片显示分屏区，点卡片=主屏全屏，点右上角 × 关闭该窗口"
+            )
+            .into(),
         );
         p.set_status_error(false);
     }
@@ -742,13 +791,22 @@ fn start_thumb_fill(p: &PickerWindow, st: &Rc<PickerState>) {
                     st_c.fill.stop();
                     return;
                 }
+                next.set(i + 1);
+                // 这一行已经抓过了（有图，或抓完写了「无预览 / 已最小化 / 需管理员」之类提示）：
+                // 关闭其它卡片后重启节拍器时跳过它，保留已有缩略图，只补还没抓到的。
+                let attempted = cards
+                    .row_data(i)
+                    .map(|c| c.has_thumb || !c.note.is_empty())
+                    .unwrap_or(false);
+                if attempted {
+                    continue;
+                }
                 // borrow 只活在语句里，避免和 picker_place 的 borrow_mut 打架
                 let info = st_c.targets.borrow().get(base + i).cloned();
                 let Some(info) = info else {
                     st_c.fill.stop();
                     return;
                 };
-                next.set(i + 1);
                 // 最小化的窗口没有画面，不必浪费一次 PrintWindow
                 if info.iconic {
                     continue;
@@ -774,6 +832,7 @@ pub(crate) fn picker_hide(p: &PickerWindow, st: &Rc<PickerState>) {
     let _ = p.hide();
     // 缩略图占的是 320×180×4 ≈ 225 KB 一张，收起后立刻还回去
     p.set_cards(ModelRc::new(VecModel::from(Vec::<PickerCard>::new())));
+    *st.cards.borrow_mut() = None;
     st.targets.borrow_mut().clear();
     st.page.set(0);
     st.zone_actions.borrow_mut().clear();
@@ -1234,6 +1293,270 @@ fn hide_after(p: &PickerWindow, st: &Rc<PickerState>, delay_ms: u64) {
     });
 }
 
+// ---------- 卡片关闭（右上角 ×） ----------
+//
+// 语义是「点该窗口右上角 ×」：只向这张卡对应的顶层窗口发 WM_CLOSE，不杀进程。
+// - 单窗口程序 → 程序自己退出
+// - 多窗口程序（资源管理器 / Office）→ 只关这一张卡对应的窗口，进程还在
+// - 浏览器 → 关掉这个浏览器窗口（一期不做标签页级关闭）
+// 有未保存内容时由程序自己弹确认框；这里只复核窗口最终有没有消失。
+
+/// 关闭请求发出后的复核节奏（毫秒）：200ms 时多数程序已销毁窗口；还在就再等
+/// 350ms、500ms，最后仍可见才认定「没有退出」。三次单次定时器即可，不做循环轮询。
+const CLOSE_CHECK_MS: [u64; 3] = [200, 350, 400];
+
+/// 关闭一张卡对应的窗口（`page_i` 是页内下标，与 place 一致）。
+fn picker_close(p: &PickerWindow, st: &Rc<PickerState>, page_i: usize) {
+    let idx = st.page.get() * PICKER_PAGE_SIZE + page_i;
+    let Some(w) = st.targets.borrow().get(idx).cloned() else {
+        p.set_status_error(true);
+        p.set_status("这张卡片已经失效，重新按热键刷新一次".into());
+        return;
+    };
+    let title = card_title(&w);
+    let name = target_name(&w);
+    if !window::alive(w.hwnd) {
+        // 列表打开之后窗口已经自己没了：直接从列表移除，不用再发请求
+        remove_target(p, st, idx);
+        p.set_status_error(false);
+        p.set_status(format!("「{title}」已经不存在，已从列表移除").into());
+        return;
+    }
+    // 提权窗口：普通权限 PostMessage 会被 UIPI 拒绝，走按需提权副本（弹一次 UAC）
+    if w.elevated && !window::self_elevated() {
+        if st.elevating.get() {
+            p.set_status("正在等待管理员授权，请先在系统弹窗中确认…".into());
+            return;
+        }
+        st.elevating.set(true);
+        p.set_status_error(false);
+        p.set_status(format!("关闭 {name} 需要管理员权限，正在请求授权（请确认系统弹窗）…").into());
+        let hwnd_raw = w.hwnd.0 as isize;
+        let sess = st.session.get();
+        let spawn = std::thread::Builder::new()
+            .name("elevate-close".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let res = elevate::close_via_uac(hwnd_raw);
+                let _ = slint::invoke_from_event_loop(move || {
+                    CLOSE_DONE.with(|f| {
+                        if let Some(cb) = f.borrow().as_ref() {
+                            let cb = cb.clone();
+                            cb(sess, idx, res);
+                        }
+                    });
+                });
+            });
+        if spawn.is_err() {
+            st.elevating.set(false);
+            p.set_status_error(true);
+            p.set_status("无法启动管理员授权线程，请重试".into());
+        }
+        return;
+    }
+    send_close(p, st, &w, &title, &name);
+}
+
+/// 高权限副本返回后的收尾：成功说明副本已经替我们发出 WM_CLOSE，直接进入复核；
+/// 取消 / 失败只更新状态栏。
+fn finish_close_elevated(
+    p: &PickerWindow,
+    st: &Rc<PickerState>,
+    _idx: usize,
+    res: elevate::Outcome,
+) {
+    match res {
+        elevate::Outcome::Ok => {
+            let Some(w) = st.targets.borrow().get(_idx).cloned() else {
+                p.set_status_error(true);
+                p.set_status("这张卡片已经失效，重新按热键刷新一次".into());
+                return;
+            };
+            let title = card_title(&w);
+            let name = target_name(&w);
+            // 副本返回时目标可能已经被它发出的 WM_CLOSE 关掉了：高权限副本发完就退，
+            // 回调投递到 UI 线程要等下一拍事件循环，这点空档足够窗口销毁。
+            // 所以统一交给 watch_close —— 首轮复核发现窗口已消失就走 finish_closed，
+            // 状态栏仍写「已关闭 xxx 的窗口…还剩 N 个」，不会误报成「在授权期间已关闭」。
+            begin_close_watch(p, st, w.hwnd.0 as isize, &title, &name);
+        }
+        elevate::Outcome::Cancelled => {
+            p.set_status_error(true);
+            p.set_status("已取消管理员授权，窗口未关闭".into());
+        }
+        elevate::Outcome::Failed(msg) => {
+            p.set_status_error(true);
+            p.set_status(msg.into());
+        }
+    }
+}
+
+/// 发送 WM_CLOSE 并进入「窗口是否真的消失」的复核（普通权限路径）。
+fn send_close(p: &PickerWindow, st: &Rc<PickerState>, w: &window::WinInfo, title: &str, name: &str) {
+    match window::request_close(w.hwnd) {
+        Ok(()) => begin_close_watch(p, st, w.hwnd.0 as isize, title, name),
+        Err(e) => {
+            p.set_status_error(true);
+            p.set_status(e.into());
+        }
+    }
+}
+
+fn begin_close_watch(
+    p: &PickerWindow,
+    st: &Rc<PickerState>,
+    hwnd_raw: isize,
+    title: &str,
+    name: &str,
+) {
+    p.set_status_error(false);
+    p.set_status(format!("正在关闭 {name}「{title}」…").into());
+    watch_close(p, st, hwnd_raw, title.to_string(), name.to_string(), 0);
+}
+
+/// 分三次复核窗口是否已消失（销毁或隐藏）。收起 / 换了会话就直接放弃 ——
+/// 下一轮唤起会重新枚举窗口，不会留下失效卡片。
+fn watch_close(
+    p: &PickerWindow,
+    st: &Rc<PickerState>,
+    hwnd_raw: isize,
+    title: String,
+    name: String,
+    step: usize,
+) {
+    let delay = CLOSE_CHECK_MS.get(step).copied().unwrap_or(400);
+    let sess = st.session.get();
+    let p_w = p.as_weak();
+    let st_c = st.clone();
+    slint::Timer::single_shot(Duration::from_millis(delay), move || {
+        if st_c.session.get() != sess || !st_c.open.get() {
+            return;
+        }
+        let Some(g) = p_w.upgrade() else { return };
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        if window::close_finished(hwnd) {
+            finish_closed(&g, &st_c, hwnd_raw, &name, &title);
+            return;
+        }
+        if step + 1 < CLOSE_CHECK_MS.len() {
+            watch_close(&g, &st_c, hwnd_raw, title, name, step + 1);
+        } else {
+            g.set_status_error(true);
+            g.set_status(
+                format!(
+                    "已向 {name} 发送关闭请求，但「{title}」仍在运行：可能在等待确认，或程序忽略了关闭"
+                )
+                .into(),
+            );
+        }
+    });
+}
+
+/// 窗口确认已经关闭：按句柄找回当前列表里的位置并移除卡片。
+/// 按句柄找而不是记下标：复核是异步的，期间用户可能又关了别张卡或翻了页。
+fn finish_closed(
+    p: &PickerWindow,
+    st: &Rc<PickerState>,
+    hwnd_raw: isize,
+    name: &str,
+    title: &str,
+) {
+    let idx = st
+        .targets
+        .borrow()
+        .iter()
+        .position(|w| w.hwnd.0 as isize == hwnd_raw);
+    let Some(idx) = idx else {
+        // 已经不在列表里（例如同一张卡被连点两次 ×）：只更新状态栏
+        p.set_status_error(false);
+        p.set_status(format!("已关闭「{title}」").into());
+        return;
+    };
+    remove_target(p, st, idx);
+    let left = st.targets.borrow().len();
+    p.set_status_error(false);
+    if left == 0 {
+        p.set_status(format!("已关闭 {name} 的窗口「{title}」，列表里没有可摆放的窗口了").into());
+    } else {
+        p.set_status(
+            format!(
+                "已关闭 {name} 的窗口「{title}」 · 还剩 {left} 个窗口，继续悬停卡片摆放，点外面收起"
+            )
+            .into(),
+        );
+    }
+}
+
+/// 从全量列表与当前页 model 里移除一张卡，并修正页码 / 高度 / 选中项。
+/// `idx` 是全量下标（已含页偏移）。
+///
+/// 只在被删的卡位于当前页时动 model 的那一行（其余卡片保留已有缩略图，
+/// 节拍器重启后只补还没抓到的）；整页清空或页码越界才整页重渲染。
+/// 窗口高度可能从两行变一行，所以最后统一重新居中一次。
+fn remove_target(p: &PickerWindow, st: &Rc<PickerState>, idx: usize) {
+    let page = st.page.get();
+    let base = page * PICKER_PAGE_SIZE;
+    st.fill.stop();
+    if idx < st.targets.borrow().len() {
+        st.targets.borrow_mut().remove(idx);
+    }
+    let total = st.targets.borrow().len();
+    let pages = page_count_of(total);
+    let cur = page.min(pages - 1);
+    let mut need_render = cur != page;
+    let mut row_removed = false;
+    let model = st.cards.borrow().clone();
+    let mut rows_now = model.as_ref().map(|m| m.row_count()).unwrap_or(0);
+    if idx >= base {
+        if let Some(m) = model {
+            let page_i = idx - base;
+            if page_i < m.row_count() {
+                m.remove(page_i);
+                row_removed = true;
+            }
+            rows_now = m.row_count();
+        }
+        if rows_now == 0 {
+            need_render = true;
+        }
+    }
+    if need_render {
+        st.page.set(cur);
+        render_page(p, st);
+    } else {
+        p.set_page_count(pages as i32);
+        p.set_total_windows(total as i32);
+        let sel = p.get_selected().min(rows_now as i32 - 1).max(0);
+        p.set_selected(sel);
+        if row_removed {
+            start_thumb_fill(p, st);
+        }
+    }
+    fit_picker_to_monitor(p, st);
+}
+
+/// 卡片 / 状态栏里显示的窗口名：空标题用 exe 名兜底，过长截断。
+fn card_title(info: &window::WinInfo) -> String {
+    if info.title.is_empty() {
+        let base = info.exe.strip_suffix(".exe").unwrap_or(&info.exe);
+        if base.is_empty() {
+            "(无标题窗口)".to_string()
+        } else {
+            clip(base, 60)
+        }
+    } else {
+        clip(&info.title, 60)
+    }
+}
+
+fn target_name(info: &window::WinInfo) -> String {
+    if info.exe.is_empty() {
+        "窗口".to_string()
+    } else {
+        info.exe.clone()
+    }
+}
+
 /// 一张卡片的数据。`pending = true` 表示缩略图还没轮到抓，先把占位画出来 ——
 /// 这时候不能写"无预览"，否则用户会以为这个窗口抓不到画面。
 fn make_row(
@@ -1258,16 +1581,7 @@ fn make_row(
         ""
     };
     // 无标题窗口（部分桌面端应用标题为空）用进程名兜底，总比一排"(无标题窗口)"好认
-    let title = if info.title.is_empty() {
-        let base = info.exe.strip_suffix(".exe").unwrap_or(&info.exe);
-        if base.is_empty() {
-            "(无标题窗口)".to_string()
-        } else {
-            clip(base, 60)
-        }
-    } else {
-        clip(&info.title, 60)
-    };
+    let title = card_title(info);
     PickerCard {
         title: title.into(),
         exe: if info.exe.is_empty() {
