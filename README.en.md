@@ -17,7 +17,7 @@ Multipane does two things, and tries to do them well:
 ## Highlights
 
 - **Lightweight & low footprint** — pure Win32 + Slint software renderer; no Electron/WebView/.NET/VC++ runtime. About **6 MB private memory** in the tray, ~**12 MB** with the settings window open, ~0% idle CPU. The picker releases its window and render surface when hidden instead of keeping ~4 MB resident.
-- **Simple by design** — a sidebar + card layout with five pages (Overview / Wallpaper / Snap / General / About), no account, no cloud, no plugins, no auto-updater, no network calls, no telemetry. Turn off `Enable wallpaper` and it becomes a pure window-snapping tool.
+- **Simple by design** — a sidebar + card layout with five pages (Overview / Wallpaper / Snap / General / About), no account, no cloud, no plugins, no background updater, no telemetry; the only network call is the manual update check you trigger from About or the tray menu. Turn off `Enable wallpaper` and it becomes a pure window-snapping tool.
 - **Ready out of the box** — one portable exe, tray icon, optional autostart, single instance, customizable global hotkey.
 - **Native behavior** — Per-Monitor V2 DPI awareness, seamless edge-to-edge snapping on mixed-DPI setups, self-drawn dark tray menu and picker.
 
@@ -37,6 +37,7 @@ Multipane does two things, and tries to do them well:
 | On-demand elevation | Elevated target windows trigger one UAC prompt; a helper copy places or closes the window while the main process stays non-elevated |
 | Custom hotkey | Change it in settings; conflict detection suggests a free combo and keeps the old hotkey working |
 | Tray, autostart, persistence | Self-drawn tray menu, HKCU `Run` autostart with `--silent`, atomic `%AppData%\Multipane\config.json` |
+| Manual update check | "Check for updates" in About and the tray menu: cross-checks `latest.json` against the GitHub Releases API, verifies the zip's SHA-256, downloads it, replaces the install folder and restarts; no background polling |
 
 | Picker (hover reveals zones) | Pagination |
 |---|---|
@@ -44,7 +45,7 @@ Multipane does two things, and tries to do them well:
 
 ## Install
 
-1. Download `Multipane-v1.2.0-win-x64.zip` from [Releases](https://github.com/Ar-yolo/multipane/releases).
+1. Download `Multipane-v1.3.0-win-x64.zip` from [Releases](https://github.com/Ar-yolo/multipane/releases).
 2. Extract anywhere and run `multipane.exe` (portable, no installer).
 3. The binary is not code-signed; if SmartScreen appears, choose **More info → Run anyway**.
 

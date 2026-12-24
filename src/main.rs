@@ -16,6 +16,7 @@ mod single_instance;
 mod sta;
 mod thumbs;
 mod tray_menu;
+mod update;
 mod wallpaper;
 mod window;
 mod winutil;
@@ -27,6 +28,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -72,7 +74,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let code = elevate::run_close_helper(&args[1..]);
             std::process::exit(code);
         }
-        Some("--gen-assets") => {
+        // 自替换更新接力（新版本 exe 由更新流程拉起，见 update::run_apply_update）
+        Some("--apply-update") => {
+            let code = update::run_apply_update(&args[1..]);
+            std::process::exit(code);
+        }
+        // 检查更新自检：`--check-update [manifest_url]`
+        Some("--check-update") => {
+            let code = update::cli_check(args.get(1).map(String::as_str));
+            std::process::exit(code);
+        }
+        // 更新全链路自检：元数据 → 下载 → 校验 → 解压 → 接力覆盖（不重启）
+        Some("--e2e-update") => {
+            let code = update::e2e_update();
+            std::process::exit(code);
+        }
+        Some("--token-assets") => {
             gen_assets()?;
             return Ok(());
         }
@@ -1505,7 +1522,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             return Ok(());
         }
-        Some("--gen-test-folder") => {
+        Some("--token-test-folder") => {
             let dir = args.get(1).cloned().unwrap_or_else(|| "test-wp".into());
             gen_test_folder(&dir)?;
             return Ok(());
@@ -1527,6 +1544,8 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
         single_instance::Acquire::Primary => {}
     }
 
+    // 清理上次更新残留的 %TEMP%\Multipane-update-*
+    update::cleanup_stale_temp();
     autostart::sync_if_enabled();
 
     let cfg = Arc::new(Mutex::new(config::load()));
@@ -1989,6 +2008,27 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
         });
     }
 
+    // ---- 手动更新（关于页按钮 / 托盘菜单「检查更新」） ----
+    let update_state = Arc::new(Mutex::new(UpdateUiState::new()));
+    {
+        let ui_w = ui.as_weak();
+        let state = update_state.clone();
+        ui.on_check_update(move || {
+            if let Some(u) = ui_w.upgrade() {
+                update_start_check(&u, &state);
+            }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let state = update_state.clone();
+        ui.on_install_update(move || {
+            if let Some(u) = ui_w.upgrade() {
+                update_start_install(&u, &state, silent);
+            }
+        });
+    }
+
     // 设置界面没有「退出」按钮（原来紧挨「保存设置」，72px 宽，误触即丢托盘常驻）。
     // 退出只剩托盘两条路径，各自在下面留痕。
 
@@ -2187,6 +2227,24 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
                 sync_menu(&m, paused, enabled);
                 menu_hide(&st, &m);
             }
+        });
+    }
+    {
+        let ui_w = ui.as_weak();
+        let menu_w = menu.as_weak();
+        let st = menu_state.clone();
+        let ust = update_state.clone();
+        menu.on_check_update(move || {
+            if let Some(m) = menu_w.upgrade() {
+                menu_hide(&st, &m);
+            }
+            if let Some(u) = ui_w.upgrade() {
+                refresh_monitors(&u);
+                u.set_current_page(4);
+                let _ = u.show();
+                update_start_check(&u, &ust);
+            }
+            winutil::bring_to_front(APP_TITLE);
         });
     }
     {
@@ -2565,6 +2623,398 @@ fn sync_tray(tray: &AppTray, paused: bool, enabled: bool) {
     );
 }
 
+// ---------- 手动检查更新 ----------
+
+const UP_IDLE: u8 = 0;
+const UP_CHECKING: u8 = 1;
+const UP_UPTODATE: u8 = 2;
+const UP_AVAILABLE: u8 = 3;
+const UP_DOWNLOADING: u8 = 4;
+const UP_VERIFYING: u8 = 5;
+const UP_INSTALLING: u8 = 6;
+const UP_ERROR: u8 = 7;
+
+struct UpdateUiState {
+    generation: u64,
+    phase: u8,
+    info: Option<update::UpdateInfo>,
+    can_install: bool,
+    error: String,
+    progress: i32,
+    cancel: Arc<AtomicBool>,
+}
+
+impl UpdateUiState {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            phase: UP_IDLE,
+            info: None,
+            can_install: false,
+            error: String::new(),
+            progress: -1,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+/// 当前 exe 所在目录是否允许自动安装（排除开发目录、检查可写）。
+fn update_install_dir() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("无法定位当前程序：{e}"))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| "无法定位安装目录".to_string())?
+        .to_path_buf();
+    let lower = dir.to_string_lossy().to_ascii_lowercase();
+    if lower.contains("\\target\\") || lower.contains("/target/") {
+        return Err("当前从开发目录运行".into());
+    }
+    let probe = dir.join(".multipane-update-write-test");
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            Ok(dir)
+        }
+        Err(e) => Err(format!("安装目录不可写：{e}")),
+    }
+}
+
+fn update_sync_ui(ui: &AppWindow, st: &UpdateUiState) {
+    let (status, button, tone, progress, busy, can_install, notes): (
+        String,
+        &str,
+        &str,
+        i32,
+        bool,
+        bool,
+        String,
+    ) = match st.phase {
+        UP_CHECKING => (
+            "正在检查更新…".into(),
+            "检查中…",
+            "muted",
+            -1,
+            true,
+            false,
+            String::new(),
+        ),
+        UP_UPTODATE => (
+            format!("已是最新版本 v{}", update::CURRENT_VERSION),
+            "检查更新",
+            "ok",
+            -1,
+            false,
+            false,
+            String::new(),
+        ),
+        UP_AVAILABLE => {
+            let ver = st
+                .info
+                .as_ref()
+                .map(|i| i.latest_version.as_str())
+                .unwrap_or("");
+            let notes = st
+                .info
+                .as_ref()
+                .map(|i| i.notes.clone())
+                .unwrap_or_default();
+            if st.can_install {
+                (
+                    format!("发现新版本 v{ver}"),
+                    "立即更新",
+                    "accent",
+                    -1,
+                    false,
+                    true,
+                    notes,
+                )
+            } else {
+                (
+                    format!("发现新版本 v{ver}（当前目录不支持自动安装）"),
+                    "检查更新",
+                    "accent",
+                    -1,
+                    false,
+                    false,
+                    notes,
+                )
+            }
+        }
+        UP_DOWNLOADING => {
+            let ver = st
+                .info
+                .as_ref()
+                .map(|i| i.latest_version.as_str())
+                .unwrap_or("");
+            (
+                format!("正在下载更新 v{ver} · {}%", st.progress.max(0)),
+                "下载中…",
+                "accent",
+                st.progress,
+                true,
+                false,
+                String::new(),
+            )
+        }
+        UP_VERIFYING => (
+            "正在校验并解压更新包…".into(),
+            "校验中…",
+            "accent",
+            97,
+            true,
+            false,
+            String::new(),
+        ),
+        UP_INSTALLING => (
+            "正在安装并重启，请稍候…".into(),
+            "安装中…",
+            "accent",
+            100,
+            true,
+            false,
+            String::new(),
+        ),
+        UP_ERROR => (st.error.clone(), "重试", "err", -1, false, false, String::new()),
+        _ => (
+            "尚未检查更新".into(),
+            "检查更新",
+            "muted",
+            -1,
+            false,
+            false,
+            String::new(),
+        ),
+    };
+    ui.set_update_status(status.into());
+    ui.set_update_button(button.into());
+    ui.set_update_tone(tone.into());
+    ui.set_update_progress(progress);
+    ui.set_update_busy(busy);
+    ui.set_update_can_install(can_install);
+    ui.set_update_notes(notes.into());
+}
+
+fn update_post(
+    ui_w: slint::Weak<AppWindow>,
+    state: Arc<Mutex<UpdateUiState>>,
+    token: u64,
+    f: impl FnOnce(&mut UpdateUiState) + Send + 'static,
+) {
+    let _ = slint::invoke_from_event_loop(move || {
+        let Some(u) = ui_w.upgrade() else {
+            return;
+        };
+        let mut st = state.lock().unwrap();
+        if st.generation != token {
+            return;
+        }
+        f(&mut st);
+        update_sync_ui(&u, &st);
+    });
+}
+
+fn update_start_check(ui: &AppWindow, state: &Arc<Mutex<UpdateUiState>>) {
+    let token = {
+        let mut st = state.lock().unwrap();
+        let old = std::mem::replace(&mut st.cancel, Arc::new(AtomicBool::new(false)));
+        old.store(true, Ordering::Relaxed);
+        st.generation = st.generation.wrapping_add(1);
+        st.phase = UP_CHECKING;
+        st.progress = -1;
+        st.can_install = false;
+        st.error.clear();
+        st.info = None;
+        update_sync_ui(ui, &st);
+        st.generation
+    };
+    let ui_w = ui.as_weak();
+    let state_c = state.clone();
+    let _ = std::thread::Builder::new()
+        .name("update-check".into())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            let res = update::check_updates(None);
+            match &res {
+                Ok(i) => config::log_line(&format!(
+                    "update: check ok latest={} has_update={}",
+                    i.latest_version, i.has_update
+                )),
+                Err(e) => config::log_line(&format!("update: check failed: {e}")),
+            }
+            update_post(ui_w, state_c, token, move |st| {
+                if st.phase != UP_CHECKING {
+                    return;
+                }
+                match res {
+                    Ok(info) => {
+                        if info.has_update {
+                            st.can_install = update_install_dir().is_ok();
+                            st.phase = UP_AVAILABLE;
+                        } else {
+                            st.can_install = false;
+                            st.phase = UP_UPTODATE;
+                        }
+                        st.info = Some(info);
+                    }
+                    Err(e) => {
+                        st.phase = UP_ERROR;
+                        st.error = e;
+                        st.can_install = false;
+                    }
+                }
+            });
+        });
+}
+
+fn update_start_install(ui: &AppWindow, state: &Arc<Mutex<UpdateUiState>>, silent: bool) {
+    let (token, info, install_dir, cancel) = {
+        let mut st = state.lock().unwrap();
+        if st.phase != UP_AVAILABLE || !st.can_install {
+            return;
+        }
+        let Some(info) = st.info.clone() else {
+            return;
+        };
+        let Ok(dir) = update_install_dir() else {
+            st.phase = UP_ERROR;
+            st.error = "安装目录不可写，无法自动更新。".into();
+            st.can_install = false;
+            update_sync_ui(ui, &st);
+            return;
+        };
+        let old = std::mem::replace(&mut st.cancel, Arc::new(AtomicBool::new(false)));
+        old.store(true, Ordering::Relaxed);
+        let cancel = st.cancel.clone();
+        st.phase = UP_DOWNLOADING;
+        st.progress = 0;
+        st.can_install = false;
+        update_sync_ui(ui, &st);
+        (st.generation, info, dir, cancel)
+    };
+
+    let ui_w = ui.as_weak();
+    let state_c = state.clone();
+    let _ = std::thread::Builder::new()
+        .name("update-dl".into())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            let fail = |ui_w: slint::Weak<AppWindow>,
+                        state_c: Arc<Mutex<UpdateUiState>>,
+                        msg: String| {
+                update_post(ui_w, state_c, token, move |st| {
+                    if st.phase == UP_DOWNLOADING || st.phase == UP_VERIFYING {
+                        st.phase = UP_ERROR;
+                        st.error = msg;
+                        st.can_install = false;
+                        st.progress = -1;
+                    }
+                });
+            };
+            let pid = std::process::id();
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let zip = std::env::temp_dir().join(format!(
+                "Multipane-update-{}-{pid}-{stamp}.zip",
+                info.latest_version
+            ));
+            let staging_root = std::env::temp_dir().join(format!(
+                "Multipane-update-{}-{pid}-{stamp}",
+                info.latest_version
+            ));
+            let mut last_pct: i32 = -1;
+            let ui_p = ui_w.clone();
+            let state_p = state_c.clone();
+            let mut cb = |pct: u32| {
+                let p = pct.min(96) as i32;
+                if p == last_pct {
+                    return;
+                }
+                last_pct = p;
+                let ui_w = ui_p.clone();
+                let state_c = state_p.clone();
+                let _ = slint::invoke_from_event_loop(move || {
+                    let Some(u) = ui_w.upgrade() else {
+                        return;
+                    };
+                    let mut st = state_c.lock().unwrap();
+                    if st.generation != token || st.phase != UP_DOWNLOADING {
+                        return;
+                    }
+                    st.progress = p;
+                    update_sync_ui(&u, &st);
+                });
+            };
+            if let Err(e) = update::download_zip(&info, &zip, &cancel, &mut cb) {
+                let _ = std::fs::remove_file(&zip);
+                fail(ui_w, state_c, format!("下载失败：{e}"));
+                return;
+            }
+            update_post(ui_w.clone(), state_c.clone(), token, |st| {
+                if st.phase == UP_DOWNLOADING {
+                    st.phase = UP_VERIFYING;
+                    st.progress = 97;
+                }
+            });
+            let staged_exe = match update::extract_and_validate(&zip, &info.latest_version, &staging_root) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&zip);
+                    let _ = std::fs::remove_dir_all(&staging_root);
+                    fail(ui_w, state_c, format!("更新包处理失败：{e}"));
+                    return;
+                }
+            };
+            let _ = std::fs::remove_file(&zip);
+            let Some(src_dir) = staged_exe.parent().map(|p| p.to_path_buf()) else {
+                let _ = std::fs::remove_dir_all(&staging_root);
+                fail(ui_w, state_c, "更新包目录异常。".into());
+                return;
+            };
+            update_post(ui_w.clone(), state_c.clone(), token, |st| {
+                if st.phase == UP_VERIFYING {
+                    st.phase = UP_INSTALLING;
+                    st.progress = 100;
+                }
+            });
+            let mut args: Vec<String> = vec![
+                "--apply-update".into(),
+                pid.to_string(),
+                install_dir.to_string_lossy().into_owned(),
+                src_dir.to_string_lossy().into_owned(),
+            ];
+            if silent {
+                args.push("--silent".into());
+            }
+            match std::process::Command::new(&staged_exe)
+                .args(&args)
+                .current_dir(&src_dir)
+                .spawn()
+            {
+                Ok(_) => {
+                    config::log_line(&format!(
+                        "update: relay spawned v{} -> {}",
+                        info.latest_version,
+                        install_dir.display()
+                    ));
+                    // 留出一点时间让 UI 画出「正在安装并重启」
+                    std::thread::sleep(Duration::from_millis(450));
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    let _ = std::fs::remove_dir_all(&staging_root);
+                    fail(ui_w, state_c, format!("无法启动更新程序：{e}"));
+                }
+            }
+        });
+}
+
 // ---------- 自绘托盘菜单 ----------
 
 /// 主窗口初始尺寸（逻辑像素）。app.slint 里不写死尺寸，只为让窗口可调整。
@@ -2577,7 +3027,7 @@ const APP_TITLE: &str = "Multipane";
 
 /// 与 ui/app.slint 里 `TrayMenu` 的 width / height 保持一致（逻辑像素）
 const MENU_W: f32 = 190.0;
-const MENU_H: f32 = 217.0;
+const MENU_H: f32 = 251.0;
 
 /// 菜单窗口运行时状态：HWND 懒获取、开关状态、失焦轮询计时器。
 /// 计时器只在菜单打开期间运行，关掉就停，空闲时零唤醒。

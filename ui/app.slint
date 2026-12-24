@@ -961,6 +961,15 @@ export component AppWindow inherits Window {
     in property <string> current-name: "尚未应用";
     in property <image> current-thumb;
     in-out property <[WallpaperItem]> items;
+    // ---- 手动更新（关于页） ----
+    in property <string> update-status: "尚未检查更新";
+    in property <string> update-notes: "";
+    in property <string> update-button: "检查更新";
+    // muted / ok / accent / err
+    in property <string> update-tone: "muted";
+    in property <int> update-progress: -1;
+    in property <bool> update-busy: false;
+    in property <bool> update-can-install: false;
 
     // 自适应网格：内容区宽 = 窗口宽 - 侧栏 208 - 内容左右 48 - 卡片内边距 38，
     // 每格目标 132px，窗口拉宽自动增列（1180 宽时为 6 列）。
@@ -976,7 +985,7 @@ export component AppWindow inherits Window {
 
     // 状态栏右侧提示（按页切换）；左侧始终是热键错误或运行状态
     private property <string> status-tip: root.current-page == 0
-        ? "Multipane v1.2.0"
+        ? "Multipane v1.3.0"
         : (root.current-page == 1
             ? "修改后点右上角「保存设置」生效"
             : (root.current-page == 2
@@ -997,6 +1006,8 @@ export component AppWindow inherits Window {
     callback refresh-monitors();
     callback open-config-dir();
     callback open-url(string);
+    callback check-update();
+    callback install-update();
     callback request-thumb(index: int);
     callback activate(index: int);
 
@@ -2266,7 +2277,7 @@ export component AppWindow inherits Window {
 
                             Rectangle {
                                 width: 560px;
-                                height: 452px;
+                                height: 480px;
                                 background: #202329;
                                 border-color: #2c3037;
                                 border-width: 1px;
@@ -2300,20 +2311,25 @@ export component AppWindow inherits Window {
                                     }
                                     Rectangle { height: 3px; }
                                     Text {
-                                        text: "版本 v1.2.0";
+                                        text: "版本 v1.3.0";
                                         font-size: 12px;
                                         color: #8b93a1;
                                         horizontal-alignment: center;
                                     }
                                     Rectangle { height: 12px; }
                                     Text {
-                                        text: "轻量的多屏管理与壁纸同步工具。\n多屏同图轮播 + 任意窗口一键分屏，单文件 exe，不联网、无遥测。";
+                                        text: root.update-notes != ""
+                                            ? root.update-notes
+                                            : "轻量的多屏管理与壁纸同步工具。\n多屏同图轮播 + 任意窗口一键分屏，单文件 exe，不联网、无遥测。";
                                         font-size: 13px;
-                                        color: #b6bdc8;
+                                        color: root.update-notes != "" ? #A3B8FF : #b6bdc8;
                                         horizontal-alignment: center;
+                                        vertical-alignment: center;
                                         wrap: word-wrap;
+                                        height: 38px;
+                                        overflow: elide;
                                     }
-                                    Rectangle { height: 14px; }
+                                    Rectangle { height: 12px; }
                                     HorizontalLayout {
                                         alignment: center;
                                         spacing: 8px;
@@ -2361,7 +2377,32 @@ export component AppWindow inherits Window {
                                             }
                                         }
                                     }
-                                    Rectangle { height: 16px; }
+                                    Rectangle { height: 8px; }
+                                    // 手动更新状态与进度（下载时才填充进度条）
+                                    Text {
+                                        text: root.update-status;
+                                        color: root.update-tone == "ok" ? #34d399 : (root.update-tone == "accent" ? #A3B8FF : (root.update-tone == "err" ? #fca5a5 : #8b93a1));
+                                        font-size: 12px;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                        width: 100%;
+                                        height: 16px;
+                                        overflow: elide;
+                                    }
+                                    Rectangle { height: 4px; }
+                                    Rectangle {
+                                        width: 100%;
+                                        height: 4px;
+                                        border-radius: 2px;
+                                        background: root.update-progress >= 0 ? #262b32 : transparent;
+                                        if root.update-progress >= 0 : Rectangle {
+                                            width: parent.width * (root.update-progress * 1.0 / 100.0);
+                                            height: 4px;
+                                            border-radius: 2px;
+                                            background: #3F5FE1;
+                                        }
+                                    }
+                                    Rectangle { height: 8px; }
                                     HorizontalLayout {
                                         alignment: center;
                                         spacing: 8px;
@@ -2376,6 +2417,19 @@ export component AppWindow inherits Window {
                                             ghost: true;
                                             width: 104px;
                                             clicked => { root.open-url("https://github.com/Ar-yolo/multipane/blob/master/CHANGELOG.md"); }
+                                        }
+                                        Btn {
+                                            text: root.update-button;
+                                            ghost: true;
+                                            width: 88px;
+                                            enabled: !root.update-busy;
+                                            clicked => {
+                                                if root.update-can-install {
+                                                    root.install-update();
+                                                } else {
+                                                    root.check-update();
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -2585,8 +2639,8 @@ export component TrayMenu inherits Window {
     no-frame: true;
     always-on-top: true;
     width: 190px;
-    // 6 行 + 1 条分隔线 + 内边距。改行数时这里和 main.rs 的 MENU_H 要一起改
-    height: 217px;
+    // 7 行 + 1 条分隔线 + 内边距。改行数时这里和 main.rs 的 MENU_H 要一起改
+    height: 251px;
     background: #1a1e26;
     default-font-family: "Microsoft YaHei";
 
@@ -2602,6 +2656,7 @@ export component TrayMenu inherits Window {
     callback next-now();
     callback toggle-pause();
     callback show-about();
+    callback check-update();
     callback quit-app();
     callback dismiss();
 
@@ -2645,6 +2700,10 @@ export component TrayMenu inherits Window {
                 Rectangle {
                     height: 1px;
                     background: #333b4a;
+                }
+                MenuRow {
+                    label: "检查更新";
+                    activated => { root.check-update(); }
                 }
                 MenuRow {
                     label: "关于";
