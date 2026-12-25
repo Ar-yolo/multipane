@@ -1,7 +1,7 @@
 {
-  "version": "1.3.1",
-  "notes": "选择层界面极简化（头部只留宫格图标与窗口数，说明收进右上角 ? 气泡；底部默认不显示说明，仅多页或临时状态时出现），窗口缩略图改为按比例完整显示并重采样，更清晰。",
-  "sha256": "278441b2d6a727f73ab006d5868c80de195ac24e9ece30300f638e059815bc39",
-  "download_global": "https://github.com/Ar-yolo/multipane/releases/download/v1.3.1/Multipane-v1.3.1-win-x64.zip",
+  "version": "1.3.2",
+  "notes": "选择层卡片新增「结束进程」：悬停电源按钮或右键卡片，卡片内二次确认后强制结束该窗口所属进程；同进程多窗口一并关闭，系统关键进程直接拒绝。",
+  "sha256": "e71759ddb2188f65989d43eb54518c0c59c04f7fde9f32d9f28d017dabcbe4b7",
+  "download_global": "https://github.com/Ar-yolo/multipane/releases/download/v1.3.2/Multipane-v1.3.2-win-x64.zip",
   "page_global": "https://github.com/Ar-yolo/multipane/releases/latest"
 }

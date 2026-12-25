@@ -25,8 +25,8 @@ use windows::Win32::Security::{
 // windows 0.101 把 OpenProcessToken / QueryFullProcessImageNameW 放在 Threading 下，
 // 不在 Security / ProcessStatus 里（与旧版 0.5x 的路径不同，照旧路径引用会编译失败）
 use windows::Win32::System::Threading::{
-    OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, OpenProcessToken, QueryFullProcessImageNameW, TerminateProcess,
+    WaitForSingleObject, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetAncestor, GetClassNameW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
@@ -705,6 +705,117 @@ pub fn request_close(hwnd: HWND) -> Result<(), String> {
 /// 窗口后进程本来就还在。
 pub fn close_finished(hwnd: HWND) -> bool {
     unsafe { !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() }
+}
+
+/// 禁止强制结束的进程名单（小写 exe 名）。
+///
+/// 结束这些进程会让桌面/任务栏消失、登录会话异常或系统弹蓝屏，
+/// 没有"特殊警告后仍允许"的场景 —— 直接拒绝，连确认层都不弹。
+const PROTECTED_EXES: [&str; 27] = [
+    // 桌面外壳与登录会话
+    "explorer.exe",
+    "dwm.exe",
+    "winlogon.exe",
+    "wininit.exe",
+    "csrss.exe",
+    "smss.exe",
+    "lsass.exe",
+    "services.exe",
+    "svchost.exe",
+    "sihost.exe",
+    "taskhostw.exe",
+    "fontdrvhost.exe",
+    "dllhost.exe",
+    "runtimebroker.exe",
+    "shellhost.exe",
+    "startmenuexperiencehost.exe",
+    "shellexperiencehost.exe",
+    "searchhost.exe",
+    "textinputhost.exe",
+    "audiodg.exe",
+    "spoolsv.exe",
+    "lsaiso.exe",
+    // 内核伪进程（任务管理器里能看到，但没有真实句柄）
+    "system",
+    "registry",
+    "memcompression",
+    "secure system",
+    // Multipane 自己
+    "multipane.exe",
+];
+
+/// 该窗口所属进程是否被禁止结束；返回 `Some(原因)` 表示应直接拒绝。
+pub fn kill_blocked_reason(info: &WinInfo) -> Option<String> {
+    if info.exe.is_empty() {
+        return Some("取不到进程名，已禁止结束（无法确认是否为系统进程）".into());
+    }
+    if PROTECTED_EXES.contains(&info.exe.as_str()) || info.pid == std::process::id() {
+        return Some(format!(
+            "{} 是系统关键进程，已禁止结束（结束它可能导致桌面或系统异常）",
+            info.exe
+        ));
+    }
+    None
+}
+
+/// 强制结束该窗口所属的那一个进程（`TerminateProcess`，不走保存流程）。
+///
+/// 与 [`request_close`] 的区别：`WM_CLOSE` 是"请求"，程序可以弹保存确认框；
+/// 这里是**强制结束**，不可拦截、未保存内容直接丢失。调用方必须先经过二次确认。
+/// 只结束 `info.pid` 这一个进程，不递归结束子进程树，也不碰同应用的其它进程。
+///
+/// 执行前复核三件事，避免竞态下杀错进程：
+/// 1. 窗口仍存活；
+/// 2. 窗口仍属于原 pid（用户可能先点了 × 或程序换过窗口）；
+/// 3. 该 pid 当前的映像名仍与枚举时一致（防 pid 复用）。
+///
+/// 提权目标对普通权限进程会 `ACCESS_DENIED`，调用方应先看 `WinInfo::elevated`
+/// 走按需提权副本（`elevate::kill_via_uac`）。
+pub fn kill_process(info: &WinInfo) -> Result<(), String> {
+    if let Some(reason) = kill_blocked_reason(info) {
+        return Err(reason);
+    }
+    unsafe {
+        if !IsWindow(Some(info.hwnd)).as_bool() {
+            return Err("窗口已经不存在（程序可能已退出）".into());
+        }
+        let mut owner = 0u32;
+        GetWindowThreadProcessId(info.hwnd, Some(&mut owner));
+        if owner == 0 || owner != info.pid {
+            return Err("窗口所属进程已变化，已取消结束".into());
+        }
+        if exe_name(info.pid) != info.exe {
+            return Err("进程已变化（pid 可能被复用），已取消结束".into());
+        }
+        let proc = match OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            info.pid,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                return Err(format!(
+                    "无法打开 {} 的进程（错误 {}，可能需要管理员权限或被安全软件拦截）",
+                    info.exe,
+                    e.code().0 as u32
+                ));
+            }
+        };
+        let res = match TerminateProcess(proc, 1) {
+            Ok(()) => {
+                // 正常几十毫秒内退出；800ms 只是上限，给状态栏/卡片移除一个确定的时机
+                let _ = WaitForSingleObject(proc, 800);
+                Ok(())
+            }
+            Err(e) => Err(format!(
+                "结束 {} 失败（错误 {}，可能被安全软件拦截或权限不足）",
+                info.exe,
+                e.code().0 as u32
+            )),
+        };
+        let _ = CloseHandle(proc);
+        res
+    }
 }
 
 /// 把窗口叫到前台。

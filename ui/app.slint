@@ -985,7 +985,7 @@ export component AppWindow inherits Window {
 
     // 状态栏右侧提示（按页切换）；左侧始终是热键错误或运行状态
     private property <string> status-tip: root.current-page == 0
-        ? "Multipane v1.3.1"
+        ? "Multipane v1.3.2"
         : (root.current-page == 1
             ? "修改后点右上角「保存设置」生效"
             : (root.current-page == 2
@@ -2311,7 +2311,7 @@ export component AppWindow inherits Window {
                                     }
                                     Rectangle { height: 3px; }
                                     Text {
-                                        text: "版本 v1.3.1";
+                                        text: "版本 v1.3.2";
                                         font-size: 12px;
                                         color: #8b93a1;
                                         horizontal-alignment: center;

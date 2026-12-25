@@ -115,6 +115,22 @@ pub fn close_via_uac(hwnd_raw: isize) -> Outcome {
     }
 }
 
+/// 主程序（UI 线程之外的线程）调用：拉起高权限副本强制结束窗口所属进程。
+/// 提权进程对普通权限 `OpenProcess(PROCESS_TERMINATE)` 同样会被拒绝，只能按需提权。
+pub fn kill_via_uac(hwnd_raw: isize) -> Outcome {
+    let params = format!("--elevated-kill {hwnd_raw}");
+    let code = match run_elevated_child(&params) {
+        Ok(c) => c,
+        Err(o) => return o,
+    };
+    match code {
+        0 => Outcome::Ok,
+        2 => Outcome::Failed("管理员副本结束进程失败（权限不足或被安全软件拦截）".into()),
+        3 => Outcome::Failed("管理员副本校验目标窗口失败（窗口可能已关闭，或目标是受保护进程）".into()),
+        n => Outcome::Failed(format!("管理员副本异常退出（代码 {n}）")),
+    }
+}
+
 /// 高权限副本入口：`--elevated-place <hwnd> <monitor> <slot>`。
 ///
 /// 返回进程退出码；调用方在 main.rs 里拿它直接 `std::process::exit`。
@@ -161,6 +177,26 @@ pub fn run_close_helper(args: &[String]) -> i32 {
         return 3;
     }
     match window::request_close(hwnd) {
+        Ok(()) => 0,
+        Err(_) => 2,
+    }
+}
+
+/// 高权限副本入口：`--elevated-kill <hwnd>`。校验目标仍是「别人的、可见的、
+/// 带标题栏的顶层应用窗口」且不在保护名单里，然后强制结束该窗口所属进程。
+/// 退出码：0 = 已结束 / 2 = 结束失败 / 3 = 参数、目标校验或保护名单拒绝。
+pub fn run_kill_helper(args: &[String]) -> i32 {
+    let Some(hwnd_raw) = args.first().and_then(|s| s.parse::<isize>().ok()) else {
+        return 3;
+    };
+    let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+    let Some(info) = window::inspect(hwnd) else {
+        return 3;
+    };
+    if window::kill_blocked_reason(&info).is_some() {
+        return 3;
+    }
+    match window::kill_process(&info) {
         Ok(()) => 0,
         Err(_) => 2,
     }

@@ -384,6 +384,9 @@ thread_local! {
     /// 摆放要记账/判自动收起，关闭要发请求并复核窗口是否真的没了。
     static CLOSE_DONE: RefCell<Option<Rc<dyn Fn(u64, usize, elevate::Outcome)>>> =
         const { RefCell::new(None) };
+    /// 「结束进程」的按需提权副本跑完后的投递回调。参数：(会话代际号, 卡片全量下标, 副本结果)。
+    static KILL_DONE: RefCell<Option<Rc<dyn Fn(u64, usize, elevate::Outcome)>>> =
+        const { RefCell::new(None) };
 }
 
 /// 点击轮询间隔（毫秒）。
@@ -650,6 +653,61 @@ pub(crate) fn wire_picker(p: &PickerWindow, st: Rc<PickerState>) {
             }));
         });
     }
+    {
+        // 卡片悬停出现的电源按钮 / 右键卡片：请求打开结束进程的二次确认层
+        let p_w = p.as_weak();
+        let st_c = st.clone();
+        p.on_ask_kill(move |index| {
+            if !st_c.open.get() {
+                return;
+            }
+            if let Some(g) = p_w.upgrade() {
+                picker_ask_kill(&g, &st_c, index.max(0) as usize);
+            }
+        });
+    }
+    {
+        let p_w = p.as_weak();
+        let st_c = st.clone();
+        p.on_kill_cancel(move || {
+            if !st_c.open.get() {
+                return;
+            }
+            if let Some(g) = p_w.upgrade() {
+                picker_kill_cancel(&g);
+            }
+        });
+    }
+    {
+        let p_w = p.as_weak();
+        let st_c = st.clone();
+        p.on_kill_confirm(move |index| {
+            if !st_c.open.get() {
+                return;
+            }
+            if let Some(g) = p_w.upgrade() {
+                picker_kill_confirm(&g, &st_c, index.max(0) as usize);
+            }
+        });
+    }
+    {
+        // 结束进程的按需提权结果，同样经 thread_local 回到 UI 线程
+        let p_w = p.as_weak();
+        let st_c = st.clone();
+        KILL_DONE.with(|f| {
+            *f.borrow_mut() = Some(Rc::new(move |sess: u64, idx: usize, res: elevate::Outcome| {
+                if st_c.session.get() != sess {
+                    return;
+                }
+                st_c.elevating.set(false);
+                if !st_c.open.get() {
+                    return;
+                }
+                let Some(g) = p_w.upgrade() else { return };
+                finish_kill_elevated(&g, &st_c, idx, res);
+            }));
+        });
+    }
 }
 
 /// 唤起 / 收起。热键按一次开，再按一次关。
@@ -679,9 +737,18 @@ fn render_page(p: &PickerWindow, st: &Rc<PickerState>) {
     let end = (base + PICKER_PAGE_SIZE).min(total);
     let rows: Vec<PickerCard> = {
         let targets = st.targets.borrow();
+        // 每个 pid 在本次会话里一共有几张卡：确认层据此提示「同进程还有 N 个窗口」。
+        // 按全量列表统计（不只当前页），结束进程会把整个应用的卡片一起移除。
+        let mut pid_counts = std::collections::HashMap::<u32, usize>::new();
+        for t in targets.iter() {
+            *pid_counts.entry(t.pid).or_insert(0) += 1;
+        }
         targets[base..end]
             .iter()
-            .map(|info| make_row(info, None, true))
+            .map(|info| {
+                let siblings = pid_counts.get(&info.pid).copied().unwrap_or(1).saturating_sub(1);
+                make_row(info, None, true, siblings as i32)
+            })
             .collect()
     };
 
@@ -691,6 +758,7 @@ fn render_page(p: &PickerWindow, st: &Rc<PickerState>) {
     p.set_cards(model.clone().into());
     *st.cards.borrow_mut() = Some(model);
     p.set_selected(0);
+    p.set_confirm_index(-1);
     p.set_page(page as i32);
     p.set_page_count(pages as i32);
     p.set_total_windows(total as i32);
@@ -719,6 +787,7 @@ pub(crate) fn picker_open(p: &PickerWindow, st: &Rc<PickerState>) {
     st.page.set(0);
     st.reset();
     st.elevating.set(false);
+    p.set_confirm_index(-1);
     st.session.set(st.session.get() + 1);
     st.fill.stop();
 
@@ -823,7 +892,9 @@ fn start_thumb_fill(p: &PickerWindow, st: &Rc<PickerState>) {
                     continue;
                 }
                 let thumb = picker::snapshot(info.hwnd, st_c.thumb_scale.get());
-                cards.set_row_data(i, make_row(&info, thumb, false));
+                // 同进程窗口数在渲染页时就定好了，抓图替换行时沿用旧值
+                let siblings = cards.row_data(i).map(|c| c.siblings).unwrap_or(0);
+                cards.set_row_data(i, make_row(&info, thumb, false, siblings));
             }
         },
     );
@@ -835,6 +906,7 @@ pub(crate) fn picker_hide(p: &PickerWindow, st: &Rc<PickerState>) {
     }
     st.open.set(false);
     st.elevating.set(false);
+    p.set_confirm_index(-1);
     // 先停两个节拍器再换 model：反过来的话下一帧 tick 可能落到已清空的 model 上
     st.fill.stop();
     // 轮询线程不 join：它在 UI 线程上等，要白卡满一个 15ms 周期才回来。
@@ -1530,6 +1602,181 @@ fn finish_closed(
     }
 }
 
+// 结束进程（强制）：与"关闭窗口"是两套语义 —— `×` 发 WM_CLOSE（程序可弹保存框），
+// 这里 `TerminateProcess` 不可拦截、未保存内容直接丢。所以必须经过卡片内二次确认，
+// 且系统关键进程（explorer/dwm/csrss…）直接拒绝，连确认层都不弹。
+
+/// 打开结束进程的二次确认层（悬停电源按钮点击 / 右键卡片）。
+fn picker_ask_kill(p: &PickerWindow, st: &Rc<PickerState>, page_i: usize) {
+    if st.elevating.get() {
+        p.set_status_error(false);
+        p.set_status("正在等待管理员授权，请先在系统弹窗中确认…".into());
+        return;
+    }
+    let idx = st.page.get() * PICKER_PAGE_SIZE + page_i;
+    let Some(w) = st.targets.borrow().get(idx).cloned() else {
+        p.set_confirm_index(-1);
+        p.set_status_error(true);
+        p.set_status("这张卡片已经失效，重新按热键刷新一次".into());
+        return;
+    };
+    if !window::alive(w.hwnd) {
+        remove_target(p, st, idx);
+        p.set_status_error(false);
+        p.set_status(format!("「{}」已经不存在，已从列表移除", card_title(&w)).into());
+        return;
+    }
+    if let Some(reason) = window::kill_blocked_reason(&w) {
+        p.set_confirm_index(-1);
+        p.set_status_error(true);
+        p.set_status(reason.into());
+        return;
+    }
+    p.set_confirm_index(page_i as i32);
+    p.set_status_error(false);
+    p.set_status("".into());
+}
+
+/// 取消二次确认：只收起确认层，不碰目标进程。
+fn picker_kill_cancel(p: &PickerWindow) {
+    p.set_confirm_index(-1);
+    p.set_status_error(false);
+    p.set_status("".into());
+}
+
+/// 确认结束进程：复核目标后 TerminateProcess（提权窗口走按需提权副本）。
+fn picker_kill_confirm(p: &PickerWindow, st: &Rc<PickerState>, page_i: usize) {
+    // 只接受"当前正在确认的那张卡"：防止确认层被关掉后迟到的点击
+    if p.get_confirm_index() != page_i as i32 {
+        return;
+    }
+    p.set_confirm_index(-1);
+    let idx = st.page.get() * PICKER_PAGE_SIZE + page_i;
+    let Some(w) = st.targets.borrow().get(idx).cloned() else {
+        p.set_status_error(true);
+        p.set_status("这张卡片已经失效，重新按热键刷新一次".into());
+        return;
+    };
+    let title = card_title(&w);
+    let name = target_name(&w);
+    if let Some(reason) = window::kill_blocked_reason(&w) {
+        p.set_status_error(true);
+        p.set_status(reason.into());
+        return;
+    }
+    if !window::alive(w.hwnd) {
+        remove_target(p, st, idx);
+        p.set_status_error(false);
+        p.set_status(format!("「{title}」已经不存在，已从列表移除").into());
+        return;
+    }
+    // 提权进程：普通权限 OpenProcess(PROCESS_TERMINATE) 会被拒绝，走按需提权副本
+    if w.elevated && !window::self_elevated() {
+        if st.elevating.get() {
+            p.set_status("正在等待管理员授权，请先在系统弹窗中确认…".into());
+            return;
+        }
+        st.elevating.set(true);
+        p.set_status_error(false);
+        p.set_status(format!("结束 {name} 需要管理员权限，正在请求授权（请确认系统弹窗）…").into());
+        let hwnd_raw = w.hwnd.0 as isize;
+        let sess = st.session.get();
+        let spawn = std::thread::Builder::new()
+            .name("elevate-kill".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let res = elevate::kill_via_uac(hwnd_raw);
+                let _ = slint::invoke_from_event_loop(move || {
+                    KILL_DONE.with(|f| {
+                        if let Some(cb) = f.borrow().as_ref() {
+                            let cb = cb.clone();
+                            cb(sess, idx, res);
+                        }
+                    });
+                });
+            });
+        if spawn.is_err() {
+            st.elevating.set(false);
+            p.set_status_error(true);
+            p.set_status("无法启动管理员授权线程，请重试".into());
+        }
+        return;
+    }
+    match window::kill_process(&w) {
+        Ok(()) => finish_killed(p, st, w.pid, &title, &name),
+        Err(e) => {
+            p.set_status_error(true);
+            p.set_status(e.into());
+        }
+    }
+}
+
+/// 高权限副本返回后的收尾。成功说明目标进程已被副本结束；
+/// 取消 / 失败只更新状态栏（进程未受影响）。
+fn finish_kill_elevated(
+    p: &PickerWindow,
+    st: &Rc<PickerState>,
+    idx: usize,
+    res: elevate::Outcome,
+) {
+    match res {
+        elevate::Outcome::Ok => {
+            // 副本期间列表可能被改过（关掉别的卡/翻页），按下标取不到就只提示
+            let w = st.targets.borrow().get(idx).cloned();
+            match w {
+                Some(w) => {
+                    let title = card_title(&w);
+                    let name = target_name(&w);
+                    finish_killed(p, st, w.pid, &title, &name);
+                }
+                None => {
+                    p.set_status_error(false);
+                    p.set_status("已结束目标进程".into());
+                }
+            }
+        }
+        elevate::Outcome::Cancelled => {
+            p.set_status_error(true);
+            p.set_status("已取消管理员授权，进程未结束".into());
+        }
+        elevate::Outcome::Failed(msg) => {
+            p.set_status_error(true);
+            p.set_status(msg.into());
+        }
+    }
+}
+
+/// 进程已结束：把同一 pid 的所有卡片一并移除（同一进程的多个窗口已全部关闭），
+/// 并写状态栏结果。`removed > 1` 时明确告知一并移除了几张卡。
+fn finish_killed(p: &PickerWindow, st: &Rc<PickerState>, pid: u32, title: &str, name: &str) {
+    let removed = remove_pid_targets(p, st, pid);
+    let left = st.targets.borrow().len();
+    p.set_confirm_index(-1);
+    p.set_status_error(false);
+    let mut msg = format!("已结束 {name} 的进程「{title}」");
+    if removed > 1 {
+        msg.push_str(&format!("（同一进程的 {removed} 个窗口卡片一并移除）"));
+    }
+    if left == 0 {
+        msg.push_str("，列表里没有可摆放的窗口了");
+    } else {
+        msg.push_str(&format!(" · 还剩 {left} 个窗口，继续悬停卡片摆放，点外面收起"));
+    }
+    p.set_status(msg.into());
+}
+
+/// 移除全量列表里所有属于 `pid` 的卡片，返回移除张数。
+fn remove_pid_targets(p: &PickerWindow, st: &Rc<PickerState>, pid: u32) -> usize {
+    let mut removed = 0usize;
+    loop {
+        let pos = st.targets.borrow().iter().position(|w| w.pid == pid);
+        let Some(idx) = pos else { break };
+        remove_target(p, st, idx);
+        removed += 1;
+    }
+    removed
+}
+
 /// 从全量列表与当前页 model 里移除一张卡，并修正页码 / 高度 / 选中项。
 /// `idx` 是全量下标（已含页偏移）。
 ///
@@ -1606,6 +1853,7 @@ fn make_row(
     info: &window::WinInfo,
     thumb: Option<SharedPixelBuffer<Rgba8Pixel>>,
     pending: bool,
+    siblings: i32,
 ) -> PickerCard {
     let has_thumb = thumb.is_some();
     let note = if pending {
@@ -1638,6 +1886,8 @@ fn make_row(
         note: note.into(),
         // 提权窗口也可点：普通权限下点击会走按需提权（弹一次 UAC）
         ready: window::alive(info.hwnd),
+        // 同 pid 的其它窗口数（确认层提示「该进程还有 N 个窗口，将一并关闭」）
+        siblings,
     }
 }
 

@@ -74,6 +74,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let code = elevate::run_close_helper(&args[1..]);
             std::process::exit(code);
         }
+        // 按需提权的结束进程副本：只认「窗口句柄」一个参数，校验目标后强制结束其所属进程。
+        Some("--elevated-kill") => {
+            let code = elevate::run_kill_helper(&args[1..]);
+            std::process::exit(code);
+        }
         // 自替换更新接力（新版本 exe 由更新流程拉起，见 update::run_apply_update）
         Some("--apply-update") => {
             let code = update::run_apply_update(&args[1..]);
@@ -702,6 +707,188 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     && exited;
                                 println!(
                                     "演示窗口消失={window_gone} 进程退出={exited} 卡片 {}→{} 总数 {}→{} 状态=「{}」",
+                                    cards_c.get(),
+                                    cards_now,
+                                    total_c.get(),
+                                    total_now,
+                                    status
+                                );
+                                println!("VERDICT {}", if pass { "PASS" } else { "FAIL" });
+                                let _ = demo_c.kill();
+                                panel::picker_hide(&g, &st_c);
+                                timer_c.stop();
+                                let _ = slint::quit_event_loop();
+                            }
+                        }
+                    },
+                );
+            }
+            let _ = slint::run_event_loop_until_quit()?;
+            return Ok(());
+        }
+        Some("--e2e-kill") => {
+            // 结束进程自检：起一次性演示窗口 → 选择层里对它依次验证
+            // ① 保护名单：explorer.exe 的伪造 WinInfo 被直接拒绝（不弹确认、不结束）；
+            // ② 请求确认 → 确认层出现 → 取消 → 进程仍活着、确认层收起；
+            // ③ 再次请求确认 → 点「结束进程」→ 进程退出、卡片移除、总数与状态同步。
+            use std::os::windows::process::CommandExt;
+            screen::make_dpi_aware();
+            const DEMO_TITLE: &str = "Multipane结束自检";
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let script = format!(
+                "Add-Type -AssemblyName System.Windows.Forms; \
+                 $f = New-Object System.Windows.Forms.Form; \
+                 $f.Text = '{DEMO_TITLE}'; \
+                 $f.StartPosition = 'Manual'; \
+                 $f.Location = New-Object System.Drawing.Point(160, 160); \
+                 $f.Width = 380; $f.Height = 240; \
+                 $null = $f.ShowDialog()"
+            );
+            let mut demo = match std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-STA", "-Command", script.as_str()])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(e) => {
+                    println!("FAIL: 启动演示窗口失败: {e}");
+                    println!("VERDICT FAIL");
+                    return Ok(());
+                }
+            };
+            let mut ready = false;
+            let mut demo_hwnd = None;
+            for _ in 0..60 {
+                std::thread::sleep(Duration::from_millis(150));
+                if let Some(w) = window::list().into_iter().find(|w| w.title == DEMO_TITLE) {
+                    demo_hwnd = Some(w.hwnd);
+                    ready = true;
+                    break;
+                }
+            }
+            println!("演示窗口就绪={ready}");
+            if !ready {
+                let _ = demo.kill();
+                let _ = demo.wait();
+                println!("VERDICT FAIL");
+                return Ok(());
+            }
+
+            // ① 保护名单：伪造 explorer.exe 的 WinInfo，应被直接拒绝且不碰真实资源管理器
+            let fake = window::WinInfo {
+                hwnd: demo_hwnd.unwrap(),
+                pid: 4,
+                title: "伪造资源管理器".into(),
+                exe: "explorer.exe".into(),
+                rect: windows::Win32::Foundation::RECT::default(),
+                elevated: false,
+                iconic: false,
+            };
+            let blocked = window::kill_blocked_reason(&fake).is_some();
+            let kill_err = window::kill_process(&fake).is_err();
+            println!("保护名单拒绝={blocked} kill_process 拒绝={kill_err}");
+
+            let p = PickerWindow::new()?;
+            let st = Rc::new(panel::PickerState::new());
+            panel::wire_picker(&p, st.clone());
+            HOTKEY_LABEL.with(|h| *h.borrow_mut() = "Ctrl+Alt+Space".into());
+            panel::picker_open(&p, &st);
+
+            let phase = Rc::new(Cell::new(0u32)); // 0 找卡 / 1 校验确认-取消-再确认 / 2 等结果
+            let tick = Rc::new(Cell::new(0u32));
+            let total_before = Rc::new(Cell::new(0i32));
+            let cards_before = Rc::new(Cell::new(0usize));
+            let cancel_ok = Rc::new(Cell::new(false));
+            let timer = Rc::new(slint::Timer::default());
+            let p_w = p.as_weak();
+            let st_c = st.clone();
+            {
+                let timer_c = timer.clone();
+                let phase_c = phase.clone();
+                let tick_c = tick.clone();
+                let total_c = total_before.clone();
+                let cards_c = cards_before.clone();
+                let cancel_c = cancel_ok.clone();
+                let mut demo_c = demo;
+                timer.start(
+                    slint::TimerMode::Repeated,
+                    Duration::from_millis(250),
+                    move || {
+                        let Some(g) = p_w.upgrade() else {
+                            timer_c.stop();
+                            let _ = slint::quit_event_loop();
+                            return;
+                        };
+                        match phase_c.get() {
+                            0 => {
+                                let cards = g.get_cards();
+                                let found = (0..cards.row_count()).find_map(|i| {
+                                    cards
+                                        .row_data(i)
+                                        .filter(|c| c.title == DEMO_TITLE)
+                                        .map(|_| i as i32)
+                                });
+                                if let Some(i) = found {
+                                    total_c.set(g.get_total_windows());
+                                    cards_c.set(cards.row_count());
+                                    println!(
+                                        "定位到演示卡片 idx={i}（当前页 {} 张 / 共 {} 个窗口），请求结束确认",
+                                        cards.row_count(),
+                                        g.get_total_windows()
+                                    );
+                                    g.invoke_ask_kill(i);
+                                    let opened = g.get_confirm_index() == i;
+                                    println!("确认层打开={opened} confirm_index={}", g.get_confirm_index());
+                                    g.invoke_kill_cancel();
+                                    let closed = g.get_confirm_index() == -1;
+                                    let still_alive = matches!(demo_c.try_wait(), Ok(None));
+                                    cancel_c.set(opened && closed && still_alive);
+                                    println!(
+                                        "取消确认：确认层收起={closed} 进程仍存活={still_alive}"
+                                    );
+                                    // 取消后再走一遍完整确认
+                                    g.invoke_ask_kill(i);
+                                    g.invoke_kill_confirm(i);
+                                    phase_c.set(1);
+                                } else {
+                                    let t = tick_c.get();
+                                    if t >= 5 {
+                                        println!("FAIL: 选择层里没找到演示窗口卡片");
+                                        println!("VERDICT FAIL");
+                                        let _ = demo_c.kill();
+                                        timer_c.stop();
+                                        let _ = slint::quit_event_loop();
+                                        return;
+                                    }
+                                    tick_c.set(t + 1);
+                                    g.invoke_page_step(1);
+                                }
+                            }
+                            _ => {
+                                let t = tick_c.get();
+                                tick_c.set(t + 1);
+                                if t < 6 {
+                                    return;
+                                }
+                                let window_gone = !window::list().iter().any(|w| w.title == DEMO_TITLE);
+                                let cards_now = g.get_cards().row_count();
+                                let total_now = g.get_total_windows();
+                                let status = g.get_status().to_string();
+                                let exited = matches!(demo_c.try_wait(), Ok(Some(_)));
+                                let confirm_closed = g.get_confirm_index() == -1;
+                                let pass = blocked
+                                    && kill_err
+                                    && cancel_c.get()
+                                    && window_gone
+                                    && exited
+                                    && cards_now == cards_c.get() - 1
+                                    && total_now == total_c.get() - 1
+                                    && status.contains("已结束")
+                                    && confirm_closed;
+                                println!(
+                                    "演示窗口消失={window_gone} 进程退出={exited} 卡片 {}→{} 总数 {}→{} 确认层收起={confirm_closed} 状态=「{}」",
                                     cards_c.get(),
                                     cards_now,
                                     total_c.get(),

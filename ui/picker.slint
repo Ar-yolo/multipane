@@ -38,6 +38,8 @@ export struct PickerCard {
     has-thumb: bool,
     note: string,
     ready: bool,
+    // 同进程的其它窗口数（结束进程确认层提示「该进程还有 N 个窗口，将一并关闭」）
+    siblings: int,
 }
 
 // 一块屏的区域行：三个按钮 = 全屏 / 第一半 / 第二半，
@@ -134,6 +136,15 @@ component Card inherits Rectangle {
     callback close(index: int);
     // 滚轮翻页：delta = -1 上一页 / +1 下一页
     callback scrolled(delta: int);
+    // 结束进程：悬停出现的 ⏻ 按钮点击 / 右键卡片都先请求确认层；
+    // 确认层里点红色「结束进程」才真正执行，点「取消」只收起确认层。
+    callback ask_kill(index: int);
+    callback cancel_kill();
+    callback confirm_kill(index: int);
+    // 这张卡正显示结束进程的二次确认层
+    in property <bool> confirming: false;
+    // 确认层打开期间禁用所有卡片的本体交互（悬停切换、点击摆放、×、电源按钮）
+    in property <bool> blocked: false;
 
     // 固定高度：内边距 20 + 标题 32 + 间距 8 + 缩略图 188 = 248px。
     // 标题从 24 加高到 32 是为了容纳 13px 标题 + 11px 进程名两行，缩略图相应少 8px。
@@ -151,6 +162,7 @@ component Card inherits Rectangle {
     // 卡片本体：hover 换边框，点击走默认动作。
     // 三个区域按钮各自在上层有自己的 TouchArea，点按钮不会漏到这里。
     ta := TouchArea {
+        enabled: !root.blocked;
         mouse-cursor: pointer;
         // 悬停切换当前卡：必须用 pointer-event，不能用 moved ——
         // Slint 的 TouchArea.moved 只在按住鼠标（ grabbed ）时才回调，
@@ -158,6 +170,11 @@ component Card inherits Rectangle {
         pointer-event(event) => {
             if event.kind == PointerEventKind.move && !root.active {
                 root.hovered(root.index);
+            }
+            // 右键卡片 = 等价入口：直接请求结束进程的二次确认层（不另做右键菜单，
+            // 右键常被系统/程序占用，且确认层本身就是要呈现的那一步）
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.right {
+                root.ask_kill(root.index);
             }
         }
         clicked => {
@@ -232,6 +249,52 @@ component Card inherits Rectangle {
                 }
             }
 
+            // 结束进程按钮：与 × 同尺寸、同位置逻辑，**平时透明**，卡片激活（悬停/选中）
+            // 才淡入 —— 高风险动作不常驻视线，避免和旁边的 × 并列时误点。
+            // 图标用 Path 画电源符号（圆环缺口 + 竖线），不用字体字符，避免 DPI 基线问题。
+            // 点击不直接结束进程，先弹卡片内二次确认层（ask_kill）。
+            Rectangle {
+                width: 24px;
+                height: 24px;
+                border-radius: 7px;
+                border-width: 1px;
+                opacity: root.active && !root.confirming ? 1.0 : 0.0;
+                animate opacity { duration: 120ms; easing: ease-out; }
+                border-color: !root.data.ready ? transparent
+                    : power-ta.pressed ? #f05a5f
+                    : power-ta.has-hover ? #f05a5f.transparentize(0.55)
+                    : transparent;
+                background: !root.data.ready ? transparent
+                    : power-ta.pressed ? #f05a5f.transparentize(0.60)
+                    : power-ta.has-hover ? #f05a5f.transparentize(0.82)
+                    : transparent;
+                animate background { duration: 90ms; easing: ease-out; }
+                animate border-color { duration: 90ms; easing: ease-out; }
+
+                Path {
+                    x: 6px;
+                    y: 6px;
+                    width: 12px;
+                    height: 12px;
+                    viewbox-width: 12;
+                    viewbox-height: 12;
+                    commands: "M 9.18 3.32 A 4.5 4.5 0 1 1 2.82 3.32 M 6 1 L 6 6";
+                    stroke: !root.data.ready ? #39424f
+                        : power-ta.pressed ? #ffffff
+                        : power-ta.has-hover ? #ffd7d8
+                        : #8793a5;
+                    stroke-width: 1.5px;
+                }
+
+                power-ta := TouchArea {
+                    enabled: !root.blocked && root.active && !root.confirming && root.data.ready;
+                    mouse-cursor: pointer;
+                    clicked => {
+                        root.ask_kill(root.index);
+                    }
+                }
+            }
+
             // 关闭按钮：24×24 圆角 7，图标用两条 1.5px 圆头线画（不用字体字符「×」，
             // 避免不同 DPI 下基线不齐）。常态透明底、叉压低对比；卡片激活提亮一档；
             // 只有鼠标压在按钮上才出现红色（同 ZoneButton 的 alpha 层级做法：
@@ -270,7 +333,7 @@ component Card inherits Rectangle {
                 }
 
                 close-ta := TouchArea {
-                    enabled: root.data.ready;
+                    enabled: !root.blocked && !root.confirming && root.data.ready;
                     mouse-cursor: pointer;
                     clicked => {
                         root.close(root.index);
@@ -346,7 +409,8 @@ component Card inherits Rectangle {
         border-color: #3a4557;
         opacity: reveal;
         visible: reveal > 0.01;
-        property <float> reveal: root.active ? 1.0 : 0.0;
+        // 确认层打开时区域按钮浮层收起，避免两层盖在一起
+        property <float> reveal: root.active && !root.confirming ? 1.0 : 0.0;
         animate reveal { duration: 140ms; easing: ease-out; }
 
         // 吃掉落在浮层空白和按钮间隙上的点击，避免穿透到卡片本体触发“主屏全屏”。
@@ -401,6 +465,133 @@ component Card inherits Rectangle {
             }
         }
     }
+
+    // 结束进程的二次确认层：盖在缩略图区域上（标题行保持可见，作为「正在结束谁」的上下文）。
+    // 默认焦点在「取消」，红色「结束进程」不绑定回车 —— 强制结束不可逆，避免顺手确认。
+    // 没有定时器 / 新图片：纯状态切换，静止即无重绘。
+    if root.confirming : Rectangle {
+        // 缩略图区：上 padding 10 + 标题行 32 + 间距 8 = 50，左右各 10
+        x: 10px;
+        y: 50px;
+        width: parent.width - 20px;
+        height: 188px;
+        border-radius: 10px;
+        background: #17131af5;
+        border-width: 1px;
+        border-color: #5a3138;
+
+        // 吃掉落在确认层上的点击与滚轮，避免穿透到卡片本体触发摆放。
+        // 必须挂一个空的 clicked：无回调的 TouchArea 不参与命中测试，点击会直接漏到卡片。
+        TouchArea {
+            mouse-cursor: default;
+            clicked => { }
+            scroll-event(event) => {
+                return reject;
+            }
+        }
+
+        VerticalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            padding-top: 12px;
+            padding-bottom: 12px;
+            spacing: 6px;
+
+            Text {
+                text: "结束 " + root.data.exe + " 的进程？";
+                color: #f1f5fb;
+                font-size: 13px;
+                font-weight: 600;
+                height: 18px;
+                overflow: elide;
+                min-width: 0px;
+            }
+            Text {
+                text: "未保存的内容会丢失，且无法恢复";
+                color: #f2a6a6;
+                font-size: 12px;
+                height: 16px;
+                overflow: elide;
+                min-width: 0px;
+            }
+            if root.data.siblings > 0 : Text {
+                text: "该进程还有 " + root.data.siblings + " 个窗口，将一并关闭";
+                color: #e8b86a;
+                font-size: 11.5px;
+                height: 16px;
+                overflow: elide;
+                min-width: 0px;
+            }
+
+            Rectangle { vertical-stretch: 1; }
+
+            HorizontalLayout {
+                height: 34px;
+                spacing: 8px;
+
+                // 取消（默认焦点）：深色中性按钮，悬停提亮
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 34px;
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: cancel-ta.has-hover ? #44526a : #323c4c;
+                    background: cancel-ta.pressed ? #2c3646
+                        : cancel-ta.has-hover ? #242c39
+                        : #1b212b;
+                    animate background { duration: 90ms; easing: ease-out; }
+                    animate border-color { duration: 90ms; easing: ease-out; }
+                    Text {
+                        text: "取消";
+                        color: #d3dbe6;
+                        font-size: 12.5px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        width: parent.width;
+                        height: parent.height;
+                    }
+                    cancel-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.cancel_kill();
+                        }
+                    }
+                }
+
+                // 结束进程：红色危险按钮（alpha 层级同 × 的红色语义）
+                Rectangle {
+                    horizontal-stretch: 1;
+                    height: 34px;
+                    border-radius: 9px;
+                    border-width: 1px;
+                    border-color: kill-ta.pressed ? #ff8a8d
+                        : kill-ta.has-hover ? #f05a5f.transparentize(0.15)
+                        : #f05a5f.transparentize(0.45);
+                    background: kill-ta.pressed ? #f05a5f.transparentize(0.35)
+                        : kill-ta.has-hover ? #f05a5f.transparentize(0.55)
+                        : #f05a5f.transparentize(0.75);
+                    animate background { duration: 90ms; easing: ease-out; }
+                    animate border-color { duration: 90ms; easing: ease-out; }
+                    Text {
+                        text: "结束进程";
+                        color: kill-ta.has-hover || kill-ta.pressed ? #ffffff : #ffd7d8;
+                        font-size: 12.5px;
+                        font-weight: 600;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                        width: parent.width;
+                        height: parent.height;
+                    }
+                    kill-ta := TouchArea {
+                        mouse-cursor: pointer;
+                        clicked => {
+                            root.confirm_kill(root.index);
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 // 翻页控件组：上一页 / 页码 / 下一页。只在多页时使用。
@@ -408,6 +599,8 @@ component Card inherits Rectangle {
 component Pager inherits HorizontalLayout {
     in property <int> page: 0;
     in property <int> page-count: 1;
+    // 确认层打开期间禁用翻页
+    in property <bool> blocked: false;
     callback step(delta: int);
 
     spacing: 8px;
@@ -435,7 +628,7 @@ component Pager inherits HorizontalLayout {
             height: parent.height;
         }
         prev-ta := TouchArea {
-            enabled: root.page > 0;
+            enabled: !root.blocked && root.page > 0;
             mouse-cursor: pointer;
             clicked => {
                 root.step(-1);
@@ -483,7 +676,7 @@ component Pager inherits HorizontalLayout {
             height: parent.height;
         }
         next-ta := TouchArea {
-            enabled: root.page + 1 < root.page-count;
+            enabled: !root.blocked && root.page + 1 < root.page-count;
             mouse-cursor: pointer;
             clicked => {
                 root.step(1);
@@ -542,12 +735,18 @@ export component PickerWindow inherits Window {
     in-out property <int> selected: 0;
     // 快捷键帮助气泡是否展开：点右上角 ? 切换，悬停到卡片上时自动收起
     in-out property <bool> help-open: false;
+    // 结束进程二次确认：正在确认的页内卡片下标；-1 = 没有确认层
+    in-out property <int> confirm-index: -1;
 
     callback place(index: int, zone: int);
     // 点卡片本体：zone 固定为主屏全屏
     callback pick_default(index: int);
     // 点卡片右上角 ×：index 与 place 一样是**页内下标**，Rust 侧入口再换算全量下标
     callback close_card(index: int);
+    // 结束进程：请求确认层 / 取消 / 确认执行（都是页内下标）
+    callback ask_kill(index: int);
+    callback kill_cancel();
+    callback kill_confirm(index: int);
     callback cancel();
     // 翻页：delta = -1 上一页 / +1 下一页
     callback page_step(delta: int);
@@ -682,24 +881,46 @@ export component PickerWindow inherits Window {
                             width: 324px;
                             index: r * 3 + c;
                             active: root.selected == r * 3 + c;
+                            confirming: root.confirm-index == r * 3 + c;
+                            blocked: root.confirm-index >= 0;
                             acrylic: root.acrylic;
                             zones: root.zone-rows;
                             data: root.cards[r * 3 + c];
                             hovered(i) => {
-                                root.selected = i;
-                                root.help-open = false;
+                                // 确认层打开期间不切换选中（其它卡片已禁用交互，这里兜底）
+                                if root.confirm-index < 0 {
+                                    root.selected = i;
+                                    root.help-open = false;
+                                }
                             }
                             place(zone) => {
-                                root.place(r * 3 + c, zone);
+                                if root.confirm-index < 0 {
+                                    root.place(r * 3 + c, zone);
+                                }
                             }
                             pick-default(i) => {
-                                root.pick_default(i);
+                                if root.confirm-index < 0 {
+                                    root.pick_default(i);
+                                }
                             }
                             close(i) => {
-                                root.close_card(i);
+                                if root.confirm-index < 0 {
+                                    root.close_card(i);
+                                }
                             }
                             scrolled(d) => {
-                                root.page_step(d);
+                                if root.confirm-index < 0 {
+                                    root.page_step(d);
+                                }
+                            }
+                            ask_kill(i) => {
+                                root.ask_kill(i);
+                            }
+                            cancel_kill => {
+                                root.kill_cancel();
+                            }
+                            confirm_kill(i) => {
+                                root.kill_confirm(i);
                             }
                         }
                     }
@@ -739,6 +960,7 @@ export component PickerWindow inherits Window {
                 if root.page-count > 1 : Pager {
                     page: root.page;
                     page-count: root.page-count;
+                    blocked: root.confirm-index >= 0;
                     step(d) => {
                         root.page_step(d);
                     }
@@ -754,6 +976,7 @@ export component PickerWindow inherits Window {
                 Pager {
                     page: root.page;
                     page-count: root.page-count;
+                    blocked: root.confirm-index >= 0;
                     step(d) => {
                         root.page_step(d);
                     }
@@ -767,6 +990,14 @@ export component PickerWindow inherits Window {
                 height: 0;
 
                 key-pressed(event) => {
+                    // 确认层打开期间：Esc 只收起确认层（不收起整层），其余按键全部吞掉，
+                    // 数字键/翻页/快捷键都失效，直到用户明确「取消」或「结束进程」。
+                    if root.confirm-index >= 0 {
+                        if event.text == "\u{1b}" {
+                            root.kill_cancel();
+                        }
+                        return accept;
+                    }
                     // 作用在"当前高亮的那张卡"上，而不是永远第一张：
                     // 鼠标移到第三张再按 1，就该摆第三张，和点击一致。
                     // 区域号顺序按屏排：1~3 主屏全屏/第一半/第二半，4~6 副屏，以此类推（最多 6）。
@@ -818,13 +1049,13 @@ export component PickerWindow inherits Window {
         // 坐标推导：根宽 1032，右 padding 16，关闭按钮 60 宽 → 关闭右缘 1016、左缘 956；
         // ? 按钮 30 宽、与关闭间距 10 → ? 右缘 946；气泡 292 宽 → x = 946 - 292 = 654；
         // y = 上 padding 16 + 头行 30 + 间距 8 = 54。
-        // 高度：上下 padding 24 + 标题 16 + 间距 10 + 6 行 × 18 + 5 个行距 × 6 = 188。
+        // 高度：上下 padding 24 + 标题 16 + 间距 10 + 7 行 × 18 + 6 个行距 × 6 = 212。
         // 底部 TouchArea 只是吃掉鼠标，避免指针在气泡上移动时穿透到卡片触发悬停/点击。
         Rectangle {
             x: 654px;
             y: 54px;
             width: 292px;
-            height: 188px;
+            height: 212px;
             border-radius: 12px;
             background: #10151ef5;
             border-width: 1px;
@@ -886,6 +1117,12 @@ export component PickerWindow inherits Window {
                         spacing: 8px;
                         Text { text: "卡片 ×"; color: #e3e9f2; font-size: 12px; width: 84px; vertical-alignment: center; overflow: elide; }
                         Text { text: "关闭该窗口"; color: #8d98a8; font-size: 12px; horizontal-stretch: 1; vertical-alignment: center; }
+                    }
+                    HorizontalLayout {
+                        height: 18px;
+                        spacing: 8px;
+                        Text { text: "电源按钮 / 右键"; color: #e3e9f2; font-size: 12px; width: 84px; vertical-alignment: center; overflow: elide; }
+                        Text { text: "结束进程（需二次确认）"; color: #8d98a8; font-size: 12px; horizontal-stretch: 1; vertical-alignment: center; }
                     }
                     HorizontalLayout {
                         height: 18px;
