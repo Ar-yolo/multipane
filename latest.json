@@ -1,7 +1,7 @@
 {
-  "version": "1.3.2",
-  "notes": "选择层卡片新增「结束进程」：悬停电源按钮或右键卡片，卡片内二次确认后强制结束该窗口所属进程；同进程多窗口一并关闭，系统关键进程直接拒绝。",
-  "sha256": "e71759ddb2188f65989d43eb54518c0c59c04f7fde9f32d9f28d017dabcbe4b7",
-  "download_global": "https://github.com/Ar-yolo/multipane/releases/download/v1.3.2/Multipane-v1.3.2-win-x64.zip",
+  "version": "1.3.3",
+  "notes": "设置与关于窗口关闭即释放：关掉窗口后释放窗口与渲染缓存，内存从约 10 MB 回落到 4~5 MB（未保存的修改不再保留，重新打开按已保存配置重建）。",
+  "sha256": "c527f243bf53934b16c51f77fd00d3b0f8476df4ec785e977cc0801624741992",
+  "download_global": "https://github.com/Ar-yolo/multipane/releases/download/v1.3.3/Multipane-v1.3.3-win-x64.zip",
   "page_global": "https://github.com/Ar-yolo/multipane/releases/latest"
 }

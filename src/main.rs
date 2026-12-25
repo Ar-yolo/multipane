@@ -1744,19 +1744,19 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
     let current_path: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let active_row: Arc<Mutex<Option<usize>>> = Arc::new(Mutex::new(None));
 
-    let ui = AppWindow::new()?;
-    let tray = AppTray::new()?;
+    let tray = Rc::new(AppTray::new()?);
     tray.set_taskbar_light(taskbar_is_light());
     // 自绘托盘菜单提前创建：设置里的「启用壁纸」开关要同步它的置灰状态
-    let menu = TrayMenu::new()?;
+    let menu = Rc::new(TrayMenu::new()?);
 
-    // 事件循环里更新单行缩略图时，靠向下转型拿回 VecModel
-    let model = std::rc::Rc::new(VecModel::<WallpaperItem>::default());
-    ui.set_items(ModelRc::from(model.clone()));
+    // 设置窗口「打开时创建、关闭即释放」：后台线程不能缓存旧窗口的 Weak，
+    // 统一经 UiHandle 取当前窗口（窗口关闭后为 None，重新打开后指向新窗口）。
+    let ui_handle = UiHandle::new();
+    let settings_slot: Rc<RefCell<Option<AppWindow>>> = Rc::new(RefCell::new(None));
 
     // ---- 缩略图服务 ----
     // 注意：slint::Image 不是 Send，跨线程只传原始 RGBA，在事件循环里再构造 Image
-    let ui_thumb = ui.as_weak();
+    let ui_thumb = ui_handle.clone();
     let row_thumb = row_of.clone();
     let cur_thumb = current_path.clone();
     let pending_thumb = pending.clone();
@@ -1768,9 +1768,9 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
         }
         let row = row_thumb.lock().ok().and_then(|m| m.get(&key).copied());
         let is_current = cur_thumb.lock().map(|c| *c == key).unwrap_or(false);
-        let ui_thumb = ui_thumb.clone();
+        let weak = ui_thumb.current();
         let _ = slint::invoke_from_event_loop(move || {
-            let Some(u) = ui_thumb.upgrade() else { return };
+            let Some(u) = weak.and_then(|w| w.upgrade()) else { return };
             let image = match res {
                 Some(t) => Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
                     &t.rgba, t.w, t.h,
@@ -1796,7 +1796,7 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
 
     // ---- 调度器 ----
     let on_applied: scheduler::AppliedFn = {
-        let ui_w = ui.as_weak();
+        let ui_applied = ui_handle.clone();
         let cur = current_path.clone();
         let row_of = row_of.clone();
         let active_row = active_row.clone();
@@ -1816,9 +1816,9 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
                 Err(_) => None,
             };
             let thumbs = thumbs.clone();
-            let ui_w = ui_w.clone();
+            let weak = ui_applied.current();
             let _ = slint::invoke_from_event_loop(move || {
-                if let Some(u) = ui_w.upgrade() {
+                if let Some(u) = weak.and_then(|w| w.upgrade()) {
                     u.set_current_name(name.clone().into());
                     u.set_status(format!("已切换：{name}").into());
                     mark_active(&u, old_row, new_row);
@@ -1835,7 +1835,511 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
         on_applied,
     ));
 
-    // ---- 初始状态 ----
+    let (init_paused, init_enabled) = {
+        let c = cfg.lock().unwrap();
+        (c.paused, c.wallpaper_enabled)
+    };
+    sync_tray(&tray, init_paused, init_enabled);
+    // ---- 设置窗口宿主：打开时按需创建、关闭即释放 ----
+    // 以前窗口常驻内存、关闭只是 hide：实测设置/关于窗关闭后进程停在专用工作集
+    // 10.3 MB（任务管理器口径）/ 私有提交 11.3 MB，不回落到冷启动的 4~5 MB ——
+    // 占着不放的是 Slint 软缓冲表面与字体缓存。改成与选择层 PickerHost 同样的
+    // 「关闭即销毁、下次打开重建」后，关掉设置窗口就回到冷启动水平。
+    let picker_host = panel::PickerHost::new();
+    let update_state = Arc::new(Mutex::new(UpdateUiState::new()));
+    let hotkey_cell: Rc<RefCell<Option<hotkey::Handle>>> = Rc::new(RefCell::new(None));
+    let hotkey_error: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let deps = SettingsDeps {
+        cfg: cfg.clone(),
+        row_of: row_of.clone(),
+        pending: pending.clone(),
+        current_path: current_path.clone(),
+        active_row: active_row.clone(),
+        thumbs: thumbs.clone(),
+        sched: sched.clone(),
+        tray: tray.clone(),
+        menu: menu.clone(),
+        picker_host: picker_host.clone(),
+        update_state: update_state.clone(),
+        hotkey_cell: hotkey_cell.clone(),
+        hotkey_error: hotkey_error.clone(),
+        ui_handle: ui_handle.clone(),
+        slot: settings_slot.clone(),
+        silent,
+    };
+    let settings = SettingsHost::new(deps);
+    {
+        // 跨线程唤起（托盘单击延迟线程 / 第二实例唤醒线程）：invoke 的闭包不捕获任何
+        // 非 Send 数据，真正持有 SettingsHost 的回调放在线程局部（仅 UI 线程读写），
+        // 和 panel::fire_from_other_thread 是同一个做法。
+        let host = settings.clone();
+        SETTINGS_OPEN.with(|f| {
+            *f.borrow_mut() = Some(Rc::new(move |page: i32| {
+                host.open_setting(page == 4);
+            }));
+        });
+    }
+
+
+
+    // 设置界面没有「退出」按钮（原来紧挨「保存设置」，72px 宽，误触即丢托盘常驻）。
+    // 退出只剩托盘两条路径，各自在下面留痕。
+
+    // ---- 托盘 ----
+    {
+        let host = settings.clone();
+        tray.on_open_ui(move || {
+            host.open();
+        });
+    }
+    {
+        let sched_c = sched.clone();
+        tray.on_next_now(move || sched_c.next_now());
+    }
+    // ---- 托盘图标点击：双击立即打开设置，单击 380ms 后打开（判定窗口内不来第二次就算单击） ----
+    {
+        let click_state = Arc::new(Mutex::new((0u8, 0u64)));
+        tray.on_tray_clicked(move || {
+            let (count, seq) = {
+                let Ok(mut st) = click_state.lock() else { return };
+                st.0 = st.0.saturating_add(1);
+                st.1 = st.1.wrapping_add(1);
+                (st.0, st.1)
+            };
+            if count >= 2 {
+                // 双击：立即打开，并取消单击的延迟任务
+                if let Ok(mut st) = click_state.lock() {
+                    st.0 = 0;
+                }
+                request_open_settings(-1);
+            } else {
+                let st = click_state.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(380));
+                    let single = {
+                        let Ok(mut st) = st.lock() else { return };
+                        if st.1 == seq && st.0 == 1 {
+                            st.0 = 0;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if single {
+                        request_open_settings(-1);
+                    }
+                });
+            }
+        });
+    }
+    {
+        let cfg_c = cfg.clone();
+        let sched_c = sched.clone();
+        let host = settings.clone();
+        let tray_w = tray.as_weak();
+        let menu_w = menu.as_weak();
+        tray.on_toggle_pause(move || {
+            // 壁纸功能关闭时托盘这一项已置灰，这里再兜一层
+            if !cfg_c.lock().map(|c| c.wallpaper_enabled).unwrap_or(true) {
+                return;
+            }
+            let paused = {
+                let Ok(mut c) = cfg_c.lock() else { return };
+                c.paused = !c.paused;
+                config::save(&c);
+                c.paused
+            };
+            sched_c.set_paused(paused);
+            sched_c.reload();
+            let enabled = cfg_c.lock().map(|c| c.wallpaper_enabled).unwrap_or(true);
+            host.set_paused_if_open(paused);
+            if let Some(t) = tray_w.upgrade() {
+                sync_tray(&t, paused, enabled);
+            }
+            if let Some(m) = menu_w.upgrade() {
+                sync_menu(&m, paused, enabled);
+            }
+        });
+    }
+    {
+        let host = settings.clone();
+        tray.on_show_about(move || {
+            host.open_about();
+        });
+    }
+    tray.on_quit_app(|| {
+        config::log_line("quit: 托盘菜单「退出」");
+        let _ = slint::quit_event_loop();
+    });
+
+    // ---- 自绘托盘右键菜单 ----
+    // 原生 TrackPopupMenu 是 Win32 菜单，深色 / 圆角 / 入场动画三样都控制不了，
+    // 所以右键走自绘窗口；菜单里的动作全部转回上面已经接好的托盘回调，逻辑只有一份。
+    // （menu 已在函数开头创建，供设置里的「启用壁纸」开关同步置灰状态）
+    {
+        let c = cfg.lock().unwrap();
+        sync_menu(&menu, c.paused, c.wallpaper_enabled);
+    }
+
+
+    let menu_state = Rc::new(MenuState {
+        hwnd: Cell::new(0),
+        open: Cell::new(false),
+        timer: slint::Timer::default(),
+        keep_open: true,
+    });
+
+    {
+        // 原生托盘菜单（自绘菜单 hook 装失败时的兜底）入口，跟热键是同一条路径
+        let host = picker_host.clone();
+        tray.on_open_manager(move || host.toggle());
+    }
+    {
+        let tray_w = tray.as_weak();
+        let menu_w = menu.as_weak();
+        let st = menu_state.clone();
+        menu.on_open_ui(move || {
+            if let Some(m) = menu_w.upgrade() {
+                menu_hide(&st, &m);
+            }
+            if let Some(t) = tray_w.upgrade() {
+                t.invoke_open_ui();
+            }
+        });
+    }
+    {
+        let menu_w = menu.as_weak();
+        let host = picker_host.clone();
+        let mst = menu_state.clone();
+        menu.on_open_manager(move || {
+            if let Some(m) = menu_w.upgrade() {
+                menu_hide(&mst, &m);
+            }
+            host.open();
+        });
+    }
+    {
+        let tray_w = tray.as_weak();
+        let menu_w = menu.as_weak();
+        let st = menu_state.clone();
+        menu.on_next_now(move || {
+            if let Some(m) = menu_w.upgrade() {
+                menu_hide(&st, &m);
+            }
+            if let Some(t) = tray_w.upgrade() {
+                t.invoke_next_now();
+            }
+        });
+    }
+    {
+        let tray_w = tray.as_weak();
+        let menu_w = menu.as_weak();
+        let cfg_c = cfg.clone();
+        let st = menu_state.clone();
+        menu.on_toggle_pause(move || {
+            if let Some(t) = tray_w.upgrade() {
+                t.invoke_toggle_pause();
+            }
+            let paused = cfg_c.lock().map(|c| c.paused).unwrap_or(false);
+            let enabled = cfg_c.lock().map(|c| c.wallpaper_enabled).unwrap_or(true);
+            if let Some(m) = menu_w.upgrade() {
+                sync_menu(&m, paused, enabled);
+                menu_hide(&st, &m);
+            }
+        });
+    }
+    {
+        let menu_w = menu.as_weak();
+        let st = menu_state.clone();
+        let host = settings.clone();
+        menu.on_check_update(move || {
+            if let Some(m) = menu_w.upgrade() {
+                menu_hide(&st, &m);
+            }
+            host.open_and_check_update();
+        });
+    }
+    {
+        let tray_w = tray.as_weak();
+        let menu_w = menu.as_weak();
+        let st = menu_state.clone();
+        menu.on_show_about(move || {
+            if let Some(m) = menu_w.upgrade() {
+                menu_hide(&st, &m);
+            }
+            if let Some(t) = tray_w.upgrade() {
+                t.invoke_show_about();
+            }
+        });
+    }
+    {
+        let tray_w = tray.as_weak();
+        let menu_w = menu.as_weak();
+        let st = menu_state.clone();
+        menu.on_quit_app(move || {
+            // 自绘菜单的退出项最终会转到托盘回调，这里记一笔是为了区分"从右键菜单点的"
+            // 和"从托盘图标菜单点的"—— 两者在日志里会相邻出现
+            config::log_line("quit: 托盘右键菜单「退出」");
+            if let Some(m) = menu_w.upgrade() {
+                menu_hide(&st, &m);
+            }
+            if let Some(t) = tray_w.upgrade() {
+                t.invoke_quit_app();
+            }
+        });
+    }
+    {
+        let menu_w = menu.as_weak();
+        let st = menu_state.clone();
+        menu.on_dismiss(move || {
+            if let Some(m) = menu_w.upgrade() {
+                menu_hide(&st, &m);
+            }
+        });
+    }
+
+    // ---- 第二个实例要求显示窗口 ----
+    {
+        single_instance::on_show_requested(|| request_open_settings(-1));
+    }
+
+    // 先把热键组合写入 HOTKEY_LABEL：设置窗口首次构建时才能显示正确的键帽
+    let hotkey_combo = {
+        let ini = cfg.lock().map(|c| c.hotkey.clone()).unwrap_or_default();
+        let combo = hotkey::Combo::parse(&ini).unwrap_or_else(|_| {
+            hotkey::Combo::parse("Ctrl+Alt+Space").expect("默认组合必须可解析")
+        });
+        HOTKEY_LABEL.with(|h| *h.borrow_mut() = combo.label());
+        combo
+    };
+
+    if !silent {
+        settings.open_setting(show_about_at_start);
+    } else if show_about_at_start {
+        settings.ensure();
+        settings.set_page_if_open(4);
+    }
+    tray.show()?;
+
+    // ---- 全局热键 ----
+    // 注册失败（被别的程序占用）不致命：托盘菜单里还有同一条入口，
+    // 只是要在状态栏说清楚，否则用户会以为热键坏了却没有任何提示。
+    {
+        let picker_fire = picker_host.clone();
+        panel::set_fire_callback(Rc::new(move || picker_fire.toggle()));
+
+        let (handle, res) = hotkey::start(hotkey_combo, Box::new(panel::fire_from_other_thread));
+        *hotkey_cell.borrow_mut() = Some(handle.clone());
+        if let Err(e) = res {
+            config::log_line(&format!("热键注册失败：{e}"));
+            // 光写日志等于没提示（0.4.6 踩过：用户只觉得"热键失灵"）。三处一起给：
+            // 状态栏变红显示冲突信息与替代组合、托盘悬停提示、静默启动也把界面拉出来。
+            let hint = hotkey_hint(hotkey_combo);
+            tray.set_tip("Multipane · 分屏快捷键未生效".into());
+            settings.set_hotkey_error(&hint);
+            settings.open();
+            // 后台每 20 秒重试：开机时恰好被别的程序占着，过一会儿它就空了
+            spawn_hotkey_retry(
+                handle.clone(),
+                hotkey_combo,
+                ui_handle.clone(),
+                tray.as_weak(),
+                hotkey_error.clone(),
+            );
+        }
+    }
+
+    // 托盘隐藏窗口要等事件循环跑起来才建出来，所以在循环里重试装 hook。
+    // 装不上（比如 Slint 改了内部类名）就退回原生菜单，其它功能不受影响。
+    arm_hook(menu.as_weak(), menu_state.clone(), None, 40);
+
+    let code = slint::run_event_loop();
+    // 事件循环返回 = 进程即将退出。如果这条日志前面没有 "quit: ..."，
+    // 说明不是用户点退出，而是 Slint 因为"所有窗口都隐藏"自己收的循环 ——
+    // 那种情况按 bug 处理。留这条就是为了把两种原因区分开。
+    config::log_line(&format!("event loop returned (code={code:?}), exiting"));
+    Ok(())
+}
+
+
+// ---------- 设置窗口宿主 ----------
+
+/// 当前设置窗口的跨线程弱引用。设置窗口关闭即销毁、下次打开重建，
+/// 后台线程（缩略图 / 调度器 / 热键重试）不能缓存某个窗口的 Weak，每次用时现取。
+#[derive(Clone)]
+struct UiHandle {
+    slot: Arc<Mutex<Option<slint::Weak<AppWindow>>>>,
+}
+
+impl UiHandle {
+    fn new() -> Self {
+        Self { slot: Arc::new(Mutex::new(None)) }
+    }
+    fn set(&self, ui: &AppWindow) {
+        if let Ok(mut g) = self.slot.lock() {
+            *g = Some(ui.as_weak());
+        }
+    }
+    fn current(&self) -> Option<slint::Weak<AppWindow>> {
+        self.slot.lock().ok().and_then(|g| g.clone())
+    }
+}
+
+/// 设置窗口的共享依赖：窗口每次打开都重建、回调重新绑定；
+/// 这里只放跨重建共享的状态（配置、缩略图服务、调度器、托盘等）。
+struct SettingsDeps {
+    cfg: Arc<Mutex<AppConfig>>,
+    row_of: Arc<Mutex<HashMap<String, usize>>>,
+    pending: Arc<Mutex<HashSet<String>>>,
+    current_path: Arc<Mutex<String>>,
+    active_row: Arc<Mutex<Option<usize>>>,
+    thumbs: Arc<thumbs::ThumbService>,
+    sched: Arc<scheduler::Scheduler>,
+    tray: Rc<AppTray>,
+    menu: Rc<TrayMenu>,
+    picker_host: Rc<panel::PickerHost>,
+    update_state: Arc<Mutex<UpdateUiState>>,
+    hotkey_cell: Rc<RefCell<Option<hotkey::Handle>>>,
+    hotkey_error: Arc<Mutex<String>>,
+    ui_handle: UiHandle,
+    slot: Rc<RefCell<Option<AppWindow>>>,
+    silent: bool,
+}
+
+/// 设置窗口宿主：关闭回调里摘掉 slot 里的强引用，窗口随最后一份引用一起销毁；
+/// 下次打开按需重建（与选择层 PickerHost 同一思路，区别是设置窗不预建隐藏备用窗）。
+struct SettingsHost {
+    deps: SettingsDeps,
+}
+
+impl SettingsHost {
+    fn new(deps: SettingsDeps) -> Rc<Self> {
+        Rc::new(Self { deps })
+    }
+
+    /// 确保当前有一个设置窗口（没有就按当前状态新建，不显示）。
+    fn ensure(&self) -> bool {
+        if self.deps.slot.borrow().is_some() {
+            return true;
+        }
+        match build_settings_window(&self.deps) {
+            Ok(u) => {
+                *self.deps.slot.borrow_mut() = Some(u);
+                true
+            }
+            Err(e) => {
+                config::log_line(&format!("设置窗口创建失败：{e}"));
+                false
+            }
+        }
+    }
+
+    /// 打开设置窗口（首次或重建）；`about` 为真时直接落到「关于」页。
+    fn open_setting(&self, about: bool) {
+        if !self.ensure() {
+            return;
+        }
+        let slot = self.deps.slot.borrow();
+        if let Some(u) = slot.as_ref() {
+            if about {
+                u.set_current_page(4);
+            }
+            show_settings_window(u);
+        }
+    }
+
+    fn open(&self) {
+        self.open_setting(false);
+    }
+
+    fn open_about(&self) {
+        self.open_setting(true);
+    }
+
+    /// 托盘菜单「检查更新」：打开到关于页并立即开始检查。
+    fn open_and_check_update(&self) {
+        self.ensure();
+        let ust = self.deps.update_state.clone();
+        let slot = self.deps.slot.borrow();
+        if let Some(u) = slot.as_ref() {
+            u.set_current_page(4);
+            show_settings_window(u);
+            update_start_check(u, &ust, self.deps.ui_handle.clone());
+        }
+    }
+
+    /// 窗口若正开着就同步暂停状态；没开就不用管（下次打开会从配置读）。
+    fn set_paused_if_open(&self, paused: bool) {
+        if let Some(u) = self.deps.slot.borrow().as_ref() {
+            u.set_paused(paused);
+        }
+    }
+
+    fn set_page_if_open(&self, page: i32) {
+        if let Some(u) = self.deps.slot.borrow().as_ref() {
+            u.set_current_page(page);
+        }
+    }
+
+    /// 记录并显示热键冲突提示（窗口没开也记着，下次打开能显示）。
+    fn set_hotkey_error(&self, msg: &str) {
+        if let Ok(mut g) = self.deps.hotkey_error.lock() {
+            *g = msg.to_string();
+        }
+        if let Some(u) = self.deps.slot.borrow().as_ref() {
+            u.set_hotkey_error(msg.into());
+        }
+    }
+}
+
+thread_local! {
+    static SETTINGS_OPEN: RefCell<Option<Rc<dyn Fn(i32)>>> = RefCell::new(None);
+}
+
+/// 跨线程请 UI 线程打开设置窗口（page=4 表示关于页）。
+/// invoke 的闭包不捕获任何非 Send 数据，真正持有 SettingsHost 的回调放在
+/// 线程局部（仅 UI 线程读写），和 panel::fire_from_other_thread 的做法一致。
+fn request_open_settings(page: i32) {
+    let _ = slint::invoke_from_event_loop(move || {
+        SETTINGS_OPEN.with(|f| {
+            if let Some(cb) = f.borrow().as_ref() {
+                cb(page);
+            }
+        });
+    });
+}
+
+/// 按当前配置与状态新建一个设置窗口并绑定全部回调。
+///
+/// 窗口关闭后由宿主整块释放；下次打开重新走这里，所以：
+/// - 每次都用新的 VecModel，旧窗口销毁时缩略图 Image 一并释放；
+/// - 未保存的编辑不会保留（关闭即放弃，重新打开读的是已保存配置）；
+/// - 正在进行的更新/热键错误状态从共享状态恢复显示。
+fn build_settings_window(deps: &SettingsDeps) -> Result<AppWindow, slint::PlatformError> {
+    let cfg = deps.cfg.clone();
+    let row_of = deps.row_of.clone();
+    let pending = deps.pending.clone();
+    let current_path = deps.current_path.clone();
+    let active_row = deps.active_row.clone();
+    let thumbs = deps.thumbs.clone();
+    let sched = deps.sched.clone();
+    let tray = deps.tray.clone();
+    let menu = deps.menu.clone();
+    let picker_host = deps.picker_host.clone();
+    let update_state = deps.update_state.clone();
+    let hotkey_cell = deps.hotkey_cell.clone();
+    let hotkey_error = deps.hotkey_error.clone();
+    let ui_handle = deps.ui_handle.clone();
+    let silent = deps.silent;
+
+    let ui = AppWindow::new()?;
+    deps.ui_handle.set(&ui);
+
+    // 每次重建都用新的 VecModel：旧窗口销毁时它连同缩略图 Image 一起释放
+    let model = Rc::new(VecModel::<WallpaperItem>::default());
+    ui.set_items(ModelRc::from(model.clone()));
+
+    // ---- 初始状态（每次重建都按当前配置与状态刷新） ----
     {
         let c = cfg.lock().unwrap().clone();
         ui.set_folder(c.folder.clone().into());
@@ -1848,12 +2352,11 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
         ui.set_autostart(autostart::is_enabled());
         refresh_monitors(&ui);
         refresh_list(&ui, &c, &row_of, &active_row);
-        if !c.last_file.is_empty() {
-            if let Ok(mut p) = current_path.lock() {
-                *p = c.last_file.clone();
-            }
-            ui.set_current_name(file_name_of(&c.last_file).into());
-            thumbs.request(PathBuf::from(&c.last_file));
+        let cur = current_path.lock().map(|p| p.clone()).unwrap_or_default();
+        let cur = if cur.is_empty() { c.last_file.clone() } else { cur };
+        if !cur.is_empty() {
+            ui.set_current_name(file_name_of(&cur).into());
+            thumbs.request(PathBuf::from(&cur));
         }
         ui.set_status(if !c.wallpaper_enabled {
             "壁纸功能已关闭 · 仅保留分屏管理".into()
@@ -1862,22 +2365,37 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
         } else {
             format!("就绪 · {} 分钟后切换下一张", c.interval_minutes).into()
         });
+        let label = HOTKEY_LABEL.with(|h| h.borrow().clone());
+        if !label.is_empty() {
+            ui.set_hotkey_text(label.clone().into());
+            set_hotkey_display(&ui, &label);
+        }
+        if let Ok(err) = hotkey_error.lock() {
+            if !err.is_empty() {
+                ui.set_hotkey_error(err.clone().into());
+            }
+        }
     }
-    let (init_paused, init_enabled) = {
-        let c = cfg.lock().unwrap();
-        (c.paused, c.wallpaper_enabled)
-    };
-    sync_tray(&tray, init_paused, init_enabled);
 
-    // ---- 关闭窗口 = 收进托盘；顺手释放缩略图热缓存 ----
+    // ---- 关闭窗口 = 收进托盘，然后释放整个窗口 ----
     {
-        let thumbs = thumbs.clone();
+        let thumbs_c = thumbs.clone();
+        let pending_c = pending.clone();
+        let slot = deps.slot.clone();
         ui.window().on_close_requested(move || {
-            thumbs.clear();
+            thumbs_c.clear();
+            if let Ok(mut p) = pending_c.lock() {
+                p.clear();
+            }
+            let slot = slot.clone();
+            // 不能在这条关闭回调里直接 drop：延到下一拍事件循环，此时回调已返回，
+            // slot 里最后一份强引用释放 → 原生窗口、软缓冲表面与字体缓存一起销毁。
+            slint::Timer::single_shot(Duration::from_millis(0), move || {
+                let _ = slot.borrow_mut().take();
+            });
             slint::CloseRequestResponse::HideWindow
         });
     }
-
     // ---- 回调：选择文件夹 ----
     {
         let ui_w = ui.as_weak();
@@ -2195,14 +2713,14 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
         });
     }
 
-    // ---- 手动更新（关于页按钮 / 托盘菜单「检查更新」） ----
-    let update_state = Arc::new(Mutex::new(UpdateUiState::new()));
+    // ---- 手动更新（关于页按钮） ----
     {
         let ui_w = ui.as_weak();
         let state = update_state.clone();
+        let ui_handle_w = ui_handle.clone();
         ui.on_check_update(move || {
             if let Some(u) = ui_w.upgrade() {
-                update_start_check(&u, &state);
+                update_start_check(&u, &state, ui_handle_w.clone());
             }
         });
     }
@@ -2211,320 +2729,12 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
         let state = update_state.clone();
         ui.on_install_update(move || {
             if let Some(u) = ui_w.upgrade() {
-                update_start_install(&u, &state, silent);
+                update_start_install(&u, &state, silent, ui_handle.clone());
             }
         });
     }
 
-    // 设置界面没有「退出」按钮（原来紧挨「保存设置」，72px 宽，误触即丢托盘常驻）。
-    // 退出只剩托盘两条路径，各自在下面留痕。
-
-    // ---- 托盘 ----
-    {
-        let ui_w = ui.as_weak();
-        tray.on_open_ui(move || {
-            if let Some(u) = ui_w.upgrade() {
-                refresh_monitors(&u);
-                let _ = u.show();
-            }
-            winutil::bring_to_front(APP_TITLE);
-        });
-    }
-    {
-        let sched_c = sched.clone();
-        tray.on_next_now(move || sched_c.next_now());
-    }
-    // ---- 托盘图标点击：双击立即打开设置，单击 380ms 后打开（判定窗口内不来第二次就算单击） ----
-    {
-        let ui_w = ui.as_weak();
-        let click_state = Arc::new(Mutex::new((0u8, 0u64)));
-        let open_ui = {
-            let ui_w = ui_w.clone();
-            move || {
-                let ui_w = ui_w.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(u) = ui_w.upgrade() {
-                        let _ = u.show();
-                    }
-                    winutil::bring_to_front(APP_TITLE);
-                });
-            }
-        };
-        let open_now = open_ui.clone();
-        tray.on_tray_clicked(move || {
-            let (count, seq) = {
-                let Ok(mut st) = click_state.lock() else { return };
-                st.0 = st.0.saturating_add(1);
-                st.1 = st.1.wrapping_add(1);
-                (st.0, st.1)
-            };
-            if count >= 2 {
-                // 双击：立即打开，并取消单击的延迟任务
-                if let Ok(mut st) = click_state.lock() {
-                    st.0 = 0;
-                }
-                open_now();
-            } else {
-                let st = click_state.clone();
-                let open_later = open_ui.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(380));
-                    let single = {
-                        let Ok(mut st) = st.lock() else { return };
-                        if st.1 == seq && st.0 == 1 {
-                            st.0 = 0;
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if single {
-                        open_later();
-                    }
-                });
-            }
-        });
-    }
-    {
-        let cfg_c = cfg.clone();
-        let sched_c = sched.clone();
-        let ui_w = ui.as_weak();
-        let tray_w = tray.as_weak();
-        let menu_w = menu.as_weak();
-        tray.on_toggle_pause(move || {
-            // 壁纸功能关闭时托盘这一项已置灰，这里再兜一层
-            if !cfg_c.lock().map(|c| c.wallpaper_enabled).unwrap_or(true) {
-                return;
-            }
-            let paused = {
-                let Ok(mut c) = cfg_c.lock() else { return };
-                c.paused = !c.paused;
-                config::save(&c);
-                c.paused
-            };
-            sched_c.set_paused(paused);
-            sched_c.reload();
-            let enabled = cfg_c.lock().map(|c| c.wallpaper_enabled).unwrap_or(true);
-            if let Some(u) = ui_w.upgrade() {
-                u.set_paused(paused);
-            }
-            if let Some(t) = tray_w.upgrade() {
-                sync_tray(&t, paused, enabled);
-            }
-            if let Some(m) = menu_w.upgrade() {
-                sync_menu(&m, paused, enabled);
-            }
-        });
-    }
-    {
-        let ui_w = ui.as_weak();
-        tray.on_show_about(move || {
-            if let Some(u) = ui_w.upgrade() {
-                u.set_current_page(4);
-                let _ = u.show();
-            }
-            winutil::bring_to_front(APP_TITLE);
-        });
-    }
-    tray.on_quit_app(|| {
-        config::log_line("quit: 托盘菜单「退出」");
-        let _ = slint::quit_event_loop();
-    });
-
-    // ---- 自绘托盘右键菜单 ----
-    // 原生 TrackPopupMenu 是 Win32 菜单，深色 / 圆角 / 入场动画三样都控制不了，
-    // 所以右键走自绘窗口；菜单里的动作全部转回上面已经接好的托盘回调，逻辑只有一份。
-    // （menu 已在函数开头创建，供设置里的「启用壁纸」开关同步置灰状态）
-    {
-        let c = cfg.lock().unwrap();
-        sync_menu(&menu, c.paused, c.wallpaper_enabled);
-    }
-
-    // 选择层改为按需创建、收起即释放（v0.5.8）：隐藏窗口不销毁会让 Slint 的
-    // softbuffer 表面和局部渲染缓存一直占着（实测常驻从 5.7 MB 涨到 14.6 MB 不回落）。
-    // PickerHost 在唤出时现建窗口，收起时连同原生窗口一起释放，静止回落到约 7 MB。
-    let picker_host = panel::PickerHost::new();
-
-    {
-        let host = picker_host.clone();
-        ui.on_open_manager(move || host.open());
-    }
-
-    let menu_state = Rc::new(MenuState {
-        hwnd: Cell::new(0),
-        open: Cell::new(false),
-        timer: slint::Timer::default(),
-        keep_open: true,
-    });
-
-    {
-        // 原生托盘菜单（自绘菜单 hook 装失败时的兜底）入口，跟热键是同一条路径
-        let host = picker_host.clone();
-        tray.on_open_manager(move || host.toggle());
-    }
-    {
-        let tray_w = tray.as_weak();
-        let menu_w = menu.as_weak();
-        let st = menu_state.clone();
-        menu.on_open_ui(move || {
-            if let Some(m) = menu_w.upgrade() {
-                menu_hide(&st, &m);
-            }
-            if let Some(t) = tray_w.upgrade() {
-                t.invoke_open_ui();
-            }
-        });
-    }
-    {
-        let menu_w = menu.as_weak();
-        let host = picker_host.clone();
-        let mst = menu_state.clone();
-        menu.on_open_manager(move || {
-            if let Some(m) = menu_w.upgrade() {
-                menu_hide(&mst, &m);
-            }
-            host.open();
-        });
-    }
-    {
-        let tray_w = tray.as_weak();
-        let menu_w = menu.as_weak();
-        let st = menu_state.clone();
-        menu.on_next_now(move || {
-            if let Some(m) = menu_w.upgrade() {
-                menu_hide(&st, &m);
-            }
-            if let Some(t) = tray_w.upgrade() {
-                t.invoke_next_now();
-            }
-        });
-    }
-    {
-        let tray_w = tray.as_weak();
-        let menu_w = menu.as_weak();
-        let cfg_c = cfg.clone();
-        let st = menu_state.clone();
-        menu.on_toggle_pause(move || {
-            if let Some(t) = tray_w.upgrade() {
-                t.invoke_toggle_pause();
-            }
-            let paused = cfg_c.lock().map(|c| c.paused).unwrap_or(false);
-            let enabled = cfg_c.lock().map(|c| c.wallpaper_enabled).unwrap_or(true);
-            if let Some(m) = menu_w.upgrade() {
-                sync_menu(&m, paused, enabled);
-                menu_hide(&st, &m);
-            }
-        });
-    }
-    {
-        let ui_w = ui.as_weak();
-        let menu_w = menu.as_weak();
-        let st = menu_state.clone();
-        let ust = update_state.clone();
-        menu.on_check_update(move || {
-            if let Some(m) = menu_w.upgrade() {
-                menu_hide(&st, &m);
-            }
-            if let Some(u) = ui_w.upgrade() {
-                refresh_monitors(&u);
-                u.set_current_page(4);
-                let _ = u.show();
-                update_start_check(&u, &ust);
-            }
-            winutil::bring_to_front(APP_TITLE);
-        });
-    }
-    {
-        let tray_w = tray.as_weak();
-        let menu_w = menu.as_weak();
-        let st = menu_state.clone();
-        menu.on_show_about(move || {
-            if let Some(m) = menu_w.upgrade() {
-                menu_hide(&st, &m);
-            }
-            if let Some(t) = tray_w.upgrade() {
-                t.invoke_show_about();
-            }
-        });
-    }
-    {
-        let tray_w = tray.as_weak();
-        let menu_w = menu.as_weak();
-        let st = menu_state.clone();
-        menu.on_quit_app(move || {
-            // 自绘菜单的退出项最终会转到托盘回调，这里记一笔是为了区分"从右键菜单点的"
-            // 和"从托盘图标菜单点的"—— 两者在日志里会相邻出现
-            config::log_line("quit: 托盘右键菜单「退出」");
-            if let Some(m) = menu_w.upgrade() {
-                menu_hide(&st, &m);
-            }
-            if let Some(t) = tray_w.upgrade() {
-                t.invoke_quit_app();
-            }
-        });
-    }
-    {
-        let menu_w = menu.as_weak();
-        let st = menu_state.clone();
-        menu.on_dismiss(move || {
-            if let Some(m) = menu_w.upgrade() {
-                menu_hide(&st, &m);
-            }
-        });
-    }
-
-    // ---- 第二个实例要求显示窗口 ----
-    {
-        let ui_w = ui.as_weak();
-        single_instance::on_show_requested(move || {
-            let ui_w = ui_w.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(u) = ui_w.upgrade() {
-                    refresh_monitors(&u);
-                    let _ = u.show();
-                }
-                winutil::bring_to_front(APP_TITLE);
-            });
-        });
-    }
-
-    if !silent {
-        show_settings_window(&ui);
-    }
-    if show_about_at_start {
-        ui.set_current_page(4);
-    }
-    tray.show()?;
-
-    // ---- 全局热键 ----
-    // 注册失败（被别的程序占用）不致命：托盘菜单里还有同一条入口，
-    // 只是要在状态栏说清楚，否则用户会以为热键坏了却没有任何提示。
-    let hotkey_cell: Rc<RefCell<Option<hotkey::Handle>>> = Rc::new(RefCell::new(None));
-    {
-        let ini = cfg.lock().map(|c| c.hotkey.clone()).unwrap_or_default();
-        let combo = hotkey::Combo::parse(&ini).unwrap_or_else(|_| {
-            hotkey::Combo::parse("Ctrl+Alt+Space").expect("默认组合必须可解析")
-        });
-        HOTKEY_LABEL.with(|h| *h.borrow_mut() = combo.label());
-        ui.set_hotkey_text(combo.label().into());
-        set_hotkey_display(&ui, &combo.label());
-
-        let host = picker_host.clone();
-        panel::set_fire_callback(Rc::new(move || host.toggle()));
-
-        let (handle, res) = hotkey::start(combo, Box::new(panel::fire_from_other_thread));
-        *hotkey_cell.borrow_mut() = Some(handle.clone());
-        if let Err(e) = res {
-            config::log_line(&format!("热键注册失败：{e}"));
-            // 光写日志等于没提示（0.4.6 踩过：用户只觉得"热键失灵"）。三处一起给：
-            // 状态栏变红显示冲突信息与替代组合、托盘悬停提示、静默启动也把界面拉出来。
-            ui.set_hotkey_error(hotkey_hint(combo).into());
-            tray.set_tip("Multipane · 分屏快捷键未生效".into());
-            show_settings_window(&ui);
-            // 后台每 20 秒重试：开机时恰好被别的程序占着，过一会儿它就空了
-            spawn_hotkey_retry(handle.clone(), combo, ui.as_weak(), tray.as_weak());
-        }
-    }
+    // ---- 应用/修改热键 ----
     {
         let ui_w = ui.as_weak();
         let tray_w = tray.as_weak();
@@ -2559,6 +2769,9 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
                         config::save(&c);
                     }
                     u.set_hotkey_error("".into());
+                    if let Ok(mut g) = hotkey_error.lock() {
+                        g.clear();
+                    }
                     if let Some(t) = tray_w.upgrade() {
                         t.set_tip("Multipane".into());
                     }
@@ -2567,14 +2780,15 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
                 Err(_) => {
                     let still = HOTKEY_LABEL.with(|h| h.borrow().clone());
                     let hint = hotkey_hint(combo);
-                    u.set_hotkey_error(
-                        if still_held {
-                            format!("{hint}（仍用 {still}）")
-                        } else {
-                            hint.clone()
-                        }
-                        .into(),
-                    );
+                    let msg = if still_held {
+                        format!("{hint}（仍用 {still}）")
+                    } else {
+                        hint.clone()
+                    };
+                    if let Ok(mut g) = hotkey_error.lock() {
+                        *g = msg.clone();
+                    }
+                    u.set_hotkey_error(msg.into());
                     u.set_status(
                         if still_held {
                             format!("改键失败，仍使用 {still}")
@@ -2588,16 +2802,17 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
         });
     }
 
-    // 托盘隐藏窗口要等事件循环跑起来才建出来，所以在循环里重试装 hook。
-    // 装不上（比如 Slint 改了内部类名）就退回原生菜单，其它功能不受影响。
-    arm_hook(menu.as_weak(), menu_state.clone(), None, 40);
+    // ---- 选择层入口 ----
+    {
+        let host = picker_host.clone();
+        ui.on_open_manager(move || host.open());
+    }
 
-    let code = slint::run_event_loop();
-    // 事件循环返回 = 进程即将退出。如果这条日志前面没有 "quit: ..."，
-    // 说明不是用户点退出，而是 Slint 因为"所有窗口都隐藏"自己收的循环 ——
-    // 那种情况按 bug 处理。留这条就是为了把两种原因区分开。
-    config::log_line(&format!("event loop returned (code={code:?}), exiting"));
-    Ok(())
+    // 反映正在进行的 / 上次的更新状态（窗口重建后不丢）
+    if let Ok(st) = update_state.lock() {
+        update_sync_ui(&ui, &st);
+    }
+    Ok(ui)
 }
 
 // ---------- 辅助 ----------
@@ -2764,8 +2979,9 @@ fn hotkey_hint(combo: hotkey::Combo) -> String {
 fn spawn_hotkey_retry(
     h: hotkey::Handle,
     combo: hotkey::Combo,
-    ui: slint::Weak<AppWindow>,
+    ui: UiHandle,
     tray: slint::Weak<AppTray>,
+    hotkey_error: Arc<Mutex<String>>,
 ) {
     std::thread::Builder::new()
         .name("hotkey-retry".into())
@@ -2779,8 +2995,12 @@ fn spawn_hotkey_retry(
                 if h.set(combo).is_ok() {
                     let label = combo.label();
                     config::log_line(&format!("热键重试成功：{label}（此前被占用）"));
+                    if let Ok(mut g) = hotkey_error.lock() {
+                        g.clear();
+                    }
+                    let weak = ui.current();
                     let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(u) = ui.upgrade() {
+                        if let Some(u) = weak.and_then(|w| w.upgrade()) {
                             u.set_hotkey_error("".into());
                             u.set_status(format!("分屏快捷键 {label} 已恢复").into());
                         }
@@ -2987,13 +3207,15 @@ fn update_sync_ui(ui: &AppWindow, st: &UpdateUiState) {
 }
 
 fn update_post(
-    ui_w: slint::Weak<AppWindow>,
+    ui_w: UiHandle,
     state: Arc<Mutex<UpdateUiState>>,
     token: u64,
     f: impl FnOnce(&mut UpdateUiState) + Send + 'static,
 ) {
     let _ = slint::invoke_from_event_loop(move || {
-        let Some(u) = ui_w.upgrade() else {
+        // 取 UI 线程上的当前设置窗口：更新途中关掉设置窗再打开，进度仍能继续显示；
+        // 窗口没开时只更新状态，等重新打开时由 build_settings_window 恢复显示。
+        let Some(u) = ui_w.current().and_then(|w| w.upgrade()) else {
             return;
         };
         let mut st = state.lock().unwrap();
@@ -3005,7 +3227,7 @@ fn update_post(
     });
 }
 
-fn update_start_check(ui: &AppWindow, state: &Arc<Mutex<UpdateUiState>>) {
+fn update_start_check(ui: &AppWindow, state: &Arc<Mutex<UpdateUiState>>, ui_handle: UiHandle) {
     let token = {
         let mut st = state.lock().unwrap();
         let old = std::mem::replace(&mut st.cancel, Arc::new(AtomicBool::new(false)));
@@ -3019,7 +3241,7 @@ fn update_start_check(ui: &AppWindow, state: &Arc<Mutex<UpdateUiState>>) {
         update_sync_ui(ui, &st);
         st.generation
     };
-    let ui_w = ui.as_weak();
+    let ui_w = ui_handle;
     let state_c = state.clone();
     let _ = std::thread::Builder::new()
         .name("update-check".into())
@@ -3058,7 +3280,12 @@ fn update_start_check(ui: &AppWindow, state: &Arc<Mutex<UpdateUiState>>) {
         });
 }
 
-fn update_start_install(ui: &AppWindow, state: &Arc<Mutex<UpdateUiState>>, silent: bool) {
+fn update_start_install(
+    ui: &AppWindow,
+    state: &Arc<Mutex<UpdateUiState>>,
+    silent: bool,
+    ui_handle: UiHandle,
+) {
     let (token, info, install_dir, cancel) = {
         let mut st = state.lock().unwrap();
         if st.phase != UP_AVAILABLE || !st.can_install {
@@ -3084,13 +3311,13 @@ fn update_start_install(ui: &AppWindow, state: &Arc<Mutex<UpdateUiState>>, silen
         (st.generation, info, dir, cancel)
     };
 
-    let ui_w = ui.as_weak();
+    let ui_w = ui_handle;
     let state_c = state.clone();
     let _ = std::thread::Builder::new()
         .name("update-dl".into())
         .stack_size(512 * 1024)
         .spawn(move || {
-            let fail = |ui_w: slint::Weak<AppWindow>,
+            let fail = |ui_w: UiHandle,
                         state_c: Arc<Mutex<UpdateUiState>>,
                         msg: String| {
                 update_post(ui_w, state_c, token, move |st| {
@@ -3127,7 +3354,7 @@ fn update_start_install(ui: &AppWindow, state: &Arc<Mutex<UpdateUiState>>, silen
                 let ui_w = ui_p.clone();
                 let state_c = state_p.clone();
                 let _ = slint::invoke_from_event_loop(move || {
-                    let Some(u) = ui_w.upgrade() else {
+                    let Some(u) = ui_w.current().and_then(|w| w.upgrade()) else {
                         return;
                     };
                     let mut st = state_c.lock().unwrap();

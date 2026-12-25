@@ -1,6 +1,6 @@
 [package]
 name = "multipane"
-version = "1.3.2"
+version = "1.3.3"
 edition = "2024"
 description = "轻量的多屏管理与壁纸同步工具：双屏同图轮播 + 任意窗口一键分屏摆放"
 license = "MIT OR Apache-2.0"
