@@ -950,6 +950,8 @@ export component AppWindow inherits Window {
     in property <[string]> hotkey-keys;
     // 非空 = 热键没占住（被别的程序占用 / 系统不允许），状态栏与快捷键卡下方变红
     in-out property <string> hotkey-error: "";
+    // 正在录制快捷键：输入框与应用按钮禁用，录制按钮变为「取消」
+    in property <bool> hotkey-recording: false;
     // 0 概览 / 1 壁纸轮播 / 2 窗口分屏 / 3 常规设置 / 4 关于
     in-out property <int> current-page: 0;
 
@@ -985,7 +987,7 @@ export component AppWindow inherits Window {
 
     // 状态栏右侧提示（按页切换）；左侧始终是热键错误或运行状态
     private property <string> status-tip: root.current-page == 0
-        ? "Multipane v1.3.4"
+        ? "Multipane v1.3.5"
         : (root.current-page == 1
             ? "修改后点右上角「保存设置」生效"
             : (root.current-page == 2
@@ -1002,6 +1004,7 @@ export component AppWindow inherits Window {
     callback open-folder();
     callback autostart-toggled(bool);
     callback apply-hotkey();
+    callback toggle-hotkey-record();
     callback open-manager();
     callback refresh-monitors();
     callback open-config-dir();
@@ -1814,7 +1817,7 @@ export component AppWindow inherits Window {
                         min-height: 0px;
                         spacing: 12px;
 
-                        // 全局快捷键（本版仍用输入框编辑，不做按键录制）
+                        // 全局快捷键
                         Rectangle {
                             height: 138px;
                             background: #202329;
@@ -1835,9 +1838,10 @@ export component AppWindow inherits Window {
                                 }
                                 Rectangle { height: 3px; }
                                 Text {
-                                    text: "在任意窗口按下即可唤起选择层；改完点「应用」立即生效，无需重启";
+                                    text: "在任意窗口按下即可唤起选择层；点「录制」自动识别键盘组合或鼠标侧键 / 中键（中键需带修饰键）";
                                     font-size: 12px;
                                     color: #8b93a1;
+                                    overflow: elide;
                                 }
                                 Rectangle { height: 10px; }
                                 HorizontalLayout {
@@ -1851,12 +1855,21 @@ export component AppWindow inherits Window {
                                     LineEdit {
                                         horizontal-stretch: 1;
                                         height: 34px;
+                                        enabled: !root.hotkey-recording;
                                         text <=> root.hotkey-text;
+                                    }
+                                    Btn {
+                                        text: root.hotkey-recording ? "取消" : "录制";
+                                        width: 64px;
+                                        height: 34px;
+                                        primary: root.hotkey-recording;
+                                        clicked => { root.toggle-hotkey-record(); }
                                     }
                                     Btn {
                                         text: "应用";
                                         width: 64px;
                                         height: 34px;
+                                        enabled: !root.hotkey-recording;
                                         clicked => { root.apply-hotkey(); }
                                     }
                                 }
@@ -1869,15 +1882,17 @@ export component AppWindow inherits Window {
                                         height: 15px;
                                         IconCheck {
                                             sz: 14px;
-                                            tint: root.hotkey-error != "" ? #fca5a5 : #A3B8FF;
+                                            tint: root.hotkey-recording ? #A3B8FF : root.hotkey-error != "" ? #fca5a5 : #A3B8FF;
                                         }
                                     }
                                     Text {
-                                        text: root.hotkey-error != ""
-                                            ? root.hotkey-error
-                                            : "组合被其他程序占用时，此处会变红并给出一个可用的替代组合，旧热键保持有效";
+                                        text: root.hotkey-recording
+                                            ? "请按下新的快捷键…（键盘需带 Ctrl/Alt/Shift/Win；侧键可单按，中键需带修饰键；Esc 取消）"
+                                            : root.hotkey-error != ""
+                                                ? root.hotkey-error
+                                                : "组合被其他程序占用时，此处会变红并给出一个可用的替代组合，旧热键保持有效";
                                         font-size: 12px;
-                                        color: root.hotkey-error != "" ? #fca5a5 : #7d8694;
+                                        color: root.hotkey-recording ? #A3B8FF : root.hotkey-error != "" ? #fca5a5 : #7d8694;
                                         vertical-alignment: center;
                                         horizontal-stretch: 1;
                                         overflow: elide;
@@ -2311,7 +2326,7 @@ export component AppWindow inherits Window {
                                     }
                                     Rectangle { height: 3px; }
                                     Text {
-                                        text: "版本 v1.3.4";
+                                        text: "版本 v1.3.5";
                                         font-size: 12px;
                                         color: #8b93a1;
                                         horizontal-alignment: center;

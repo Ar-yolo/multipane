@@ -5,6 +5,7 @@ mod config;
 mod display;
 mod elevate;
 mod hotkey;
+mod hotkey_record;
 mod layout;
 mod lockscreen;
 mod panel;
@@ -28,7 +29,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -535,7 +536,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // 然后尝试改成它 —— 必须失败，且原来的 Space 仍然有效（fire 还能响）。
             let base = hotkey::Combo::parse("Ctrl+Alt+Space")?;
             let taken = hotkey::Combo::parse("Ctrl+Alt+S")?;
-            let free = hotkey::Combo::parse("Ctrl+Alt+Q")?;
+            // 不用 Ctrl+Alt+Q：部分机器上会被输入法/聊天软件占住，导致自检误报
+            let free = hotkey::Combo::parse("Ctrl+Alt+J")?;
 
             let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let f = fired.clone();
@@ -548,6 +550,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("① 首注册 {} -> {}", base.label(), if first.is_ok() { "成功" } else { "失败" });
 
             // 本进程另起一个 ID 占住 S，等价于别的程序占用
+            let taken_vk = match taken.key {
+                hotkey::Key::Vk(vk) => vk,
+                _ => unreachable!("测试组合是键盘键"),
+            };
             let squatter = unsafe {
                 windows::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey(
                     None,
@@ -555,7 +561,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS(
                         taken.mods | windows::Win32::UI::Input::KeyboardAndMouse::MOD_NOREPEAT.0,
                     ),
-                    taken.vk,
+                    taken_vk,
                 )
             };
             println!("② 模拟占用 {} -> {}", taken.label(), if squatter.is_ok() { "已占住" } else { "占用失败" });
@@ -579,6 +585,174 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let verdict = first.is_ok() && r.is_err() && h.held() && n >= 1 && r2.is_ok();
             println!("VERDICT {}", if verdict { "PASS" } else { "FAIL" });
+            return Ok(());
+        }
+        Some("--e2e-record") => {
+            // 端到端自检：临时钩子录制快捷键（键盘组合 / 鼠标侧键 / 中键校验 / Esc 取消），
+            // 录制后自动应用并验证新热键真的能触发；同时验证录制期间暂停触发。
+            use std::sync::atomic::{AtomicUsize, Ordering as AOrd};
+            use windows::Win32::UI::Input::KeyboardAndMouse::{
+                keybd_event, mouse_event, KEYBD_EVENT_FLAGS, MOUSEEVENTF_MIDDLEDOWN,
+                MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
+            };
+
+            let fired = std::sync::Arc::new(AtomicUsize::new(0));
+            let f = fired.clone();
+            let base = hotkey::Combo::parse("Ctrl+Alt+Space")?;
+            let (h, first) = hotkey::start(
+                base,
+                Box::new(move || {
+                    f.fetch_add(1, AOrd::Relaxed);
+                }),
+            );
+            println!("① 热键线程启动 -> {}", if first.is_ok() { "成功" } else { "失败" });
+
+            let wait_fire = |before: usize, ms: u64| -> usize {
+                let mut waited = 0;
+                while waited < ms {
+                    std::thread::sleep(Duration::from_millis(40));
+                    waited += 40;
+                    let now = fired.load(AOrd::Relaxed);
+                    if now > before {
+                        return now - before;
+                    }
+                }
+                0
+            };
+
+            let record = |inject: Box<dyn FnOnce() + Send>| -> hotkey_record::RecordEnd {
+                let (tx, rx) = std::sync::mpsc::channel();
+                // 上一轮录制线程退出是异步的：短暂重试，避免自检里撞上"已经在录制中"
+                let mut rec = None;
+                for _ in 0..20 {
+                    match hotkey_record::start({
+                        let tx = tx.clone();
+                        move |end| {
+                            let _ = tx.send(end);
+                        }
+                    }) {
+                        Ok(r) => {
+                            rec = Some(r);
+                            break;
+                        }
+                        Err(e) if e == "已经在录制中" => {
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                        Err(e) => return hotkey_record::RecordEnd::Error(e),
+                    }
+                }
+                let rec = match rec {
+                    Some(r) => r,
+                    None => return hotkey_record::RecordEnd::Error("录制线程未退出".into()),
+                };
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(300));
+                    inject();
+                    std::thread::sleep(Duration::from_millis(100));
+                });
+                let end = rx
+                    .recv_timeout(Duration::from_millis(3000))
+                    .unwrap_or(hotkey_record::RecordEnd::Cancelled);
+                drop(rec);
+                end
+            };
+
+            let ctrl_alt_s = || unsafe {
+                keybd_event(0x11, 0, KEYBD_EVENT_FLAGS(0), 0);
+                keybd_event(0x12, 0, KEYBD_EVENT_FLAGS(0), 0);
+                keybd_event(0x53, 0, KEYBD_EVENT_FLAGS(0), 0);
+                std::thread::sleep(Duration::from_millis(30));
+                keybd_event(0x53, 0, KEYBD_EVENT_FLAGS(2), 0);
+                keybd_event(0x12, 0, KEYBD_EVENT_FLAGS(2), 0);
+                keybd_event(0x11, 0, KEYBD_EVENT_FLAGS(2), 0);
+            };
+            let x1 = || unsafe {
+                mouse_event(MOUSEEVENTF_XDOWN, 0, 0, 1, 0);
+                std::thread::sleep(Duration::from_millis(30));
+                mouse_event(MOUSEEVENTF_XUP, 0, 0, 1, 0);
+            };
+
+            let mut ok = true;
+
+            // 1) 录制键盘组合 Ctrl+Alt+S → 自动应用 → 按新热键触发
+            let end = record(Box::new(ctrl_alt_s));
+            let got_kb = matches!(&end, hotkey_record::RecordEnd::Captured(c) if c.label() == "Ctrl+Alt+S");
+            println!("② 录制键盘组合 -> {:?} {}", end, if got_kb { "✓" } else { "✗" });
+            ok &= got_kb;
+            if let hotkey_record::RecordEnd::Captured(c) = end {
+                let a = h.set(c);
+                println!("③ 应用 Ctrl+Alt+S -> {}", if a.is_ok() { "成功 ✓" } else { "失败 ✗" });
+                ok &= a.is_ok();
+                let before = fired.load(AOrd::Relaxed);
+                ctrl_alt_s();
+                let n = wait_fire(before, 900);
+                println!("④ 按 Ctrl+Alt+S 触发 -> {} 次（应 1）", n);
+                ok &= n >= 1;
+            } else {
+                ok = false;
+            }
+
+            // 2) 录制期间暂停：按当前热键不触发；恢复后正常
+            h.pause();
+            let before = fired.load(AOrd::Relaxed);
+            ctrl_alt_s();
+            let n_paused = wait_fire(before, 500);
+            h.resume();
+            println!("⑤ 暂停期间按热键触发 -> {} 次（应 0）", n_paused);
+            ok &= n_paused == 0;
+
+            // 3) 录制鼠标侧键一（单按，无需修饰键）→ 自动应用 → 按侧键触发
+            let end = record(Box::new(x1));
+            let got_m = matches!(&end, hotkey_record::RecordEnd::Captured(c) if c.label() == "Mouse4");
+            println!("⑥ 录制鼠标侧键一 -> {:?} {}", end, if got_m { "✓" } else { "✗" });
+            ok &= got_m;
+            if let hotkey_record::RecordEnd::Captured(c) = end {
+                let a = h.set(c);
+                println!("⑦ 应用 Mouse4 -> {}", if a.is_ok() { "成功 ✓" } else { "失败 ✗" });
+                ok &= a.is_ok();
+                let before = fired.load(AOrd::Relaxed);
+                x1();
+                let n = wait_fire(before, 900);
+                println!("⑧ 按侧键一触发 -> {} 次（应 1）", n);
+                ok &= n >= 1;
+            } else {
+                ok = false;
+            }
+
+            // 4) Esc 取消
+            let end = record(Box::new(|| unsafe {
+                keybd_event(0x1B, 0, KEYBD_EVENT_FLAGS(0), 0);
+                std::thread::sleep(Duration::from_millis(30));
+                keybd_event(0x1B, 0, KEYBD_EVENT_FLAGS(2), 0);
+            }));
+            let got_cancel = matches!(&end, hotkey_record::RecordEnd::Cancelled);
+            println!("⑨ 按 Esc 取消 -> {:?} {}", end, if got_cancel { "✓" } else { "✗" });
+            ok &= got_cancel;
+
+            // 5) 中键不带修饰键 → 应给出错误提示
+            let end = record(Box::new(|| unsafe {
+                mouse_event(MOUSEEVENTF_MIDDLEDOWN, 0, 0, 0, 0);
+                std::thread::sleep(Duration::from_millis(30));
+                mouse_event(MOUSEEVENTF_MIDDLEUP, 0, 0, 0, 0);
+            }));
+            let got_err = matches!(&end, hotkey_record::RecordEnd::Error(_));
+            println!("⑩ 单按中键 -> {:?} {}", end, if got_err { "✓" } else { "✗" });
+            ok &= got_err;
+
+            // 6) Ctrl+中键 → 合法组合
+            let end = record(Box::new(|| unsafe {
+                keybd_event(0x11, 0, KEYBD_EVENT_FLAGS(0), 0);
+                std::thread::sleep(Duration::from_millis(30));
+                mouse_event(MOUSEEVENTF_MIDDLEDOWN, 0, 0, 0, 0);
+                std::thread::sleep(Duration::from_millis(30));
+                mouse_event(MOUSEEVENTF_MIDDLEUP, 0, 0, 0, 0);
+                keybd_event(0x11, 0, KEYBD_EVENT_FLAGS(2), 0);
+            }));
+            let got_mid = matches!(&end, hotkey_record::RecordEnd::Captured(c) if c.label() == "Ctrl+Middle");
+            println!("⑪ 录制 Ctrl+中键 -> {:?} {}", end, if got_mid { "✓" } else { "✗" });
+            ok &= got_mid;
+
+            println!("VERDICT {}", if ok { "PASS" } else { "FAIL" });
             return Ok(());
         }
         Some("--e2e-close") => {
@@ -2328,7 +2502,14 @@ impl SettingsHost {
 
 thread_local! {
     static SETTINGS_OPEN: RefCell<Option<Rc<dyn Fn(i32)>>> = RefCell::new(None);
+    /// 录制线程结束后的回调分发（invoke_from_event_loop 只接受 Send 闭包，
+    /// 真正的界面操作留在 UI 线程的 thread_local 里）。带会话号，避免旧会话
+    /// 的迟到回调误作用到新窗口 / 新录制上。
+    static RECORD_END: RefCell<Option<(u64, Rc<dyn Fn(hotkey_record::RecordEnd)>)>> =
+        RefCell::new(None);
 }
+
+static RECORD_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// 跨线程请 UI 线程打开设置窗口（page=4 表示关于页）。
 /// invoke 的闭包不捕获任何非 Send 数据，真正持有 SettingsHost 的回调放在
@@ -2368,6 +2549,9 @@ fn build_settings_window(deps: &SettingsDeps) -> Result<AppWindow, slint::Platfo
 
     let ui = AppWindow::new()?;
     deps.ui_handle.set(&ui);
+    // 当前设置窗口里的录制会话（关闭窗口时自动取消）
+    let hotkey_record: Rc<RefCell<Option<hotkey_record::Recording>>> =
+        Rc::new(RefCell::new(None));
 
     // 每次重建都用新的 VecModel：旧窗口销毁时它连同缩略图 Image 一起释放
     let model = Rc::new(VecModel::<WallpaperItem>::default());
@@ -2416,7 +2600,16 @@ fn build_settings_window(deps: &SettingsDeps) -> Result<AppWindow, slint::Platfo
         let thumbs_c = thumbs.clone();
         let pending_c = pending.clone();
         let slot = deps.slot.clone();
+        let record_c = hotkey_record.clone();
+        let hk_close = hotkey_cell.clone();
         ui.window().on_close_requested(move || {
+            // 关窗时如果正在录制，先取消并立刻恢复热键触发（录制线程随后退出）
+            if let Some(rec) = record_c.borrow_mut().take() {
+                rec.cancel();
+                if let Some(h) = hk_close.borrow().as_ref() {
+                    h.resume();
+                }
+            }
             thumbs_c.clear();
             if let Ok(mut p) = pending_c.lock() {
                 p.clear();
@@ -2774,63 +2967,117 @@ fn build_settings_window(deps: &SettingsDeps) -> Result<AppWindow, slint::Platfo
         let tray_w = tray.as_weak();
         let cfg_c = cfg.clone();
         let hk = hotkey_cell.clone();
+        let hotkey_error_c = hotkey_error.clone();
         ui.on_apply_hotkey(move || {
             let Some(u) = ui_w.upgrade() else { return };
-            let combo = match hotkey::Combo::parse(&u.get_hotkey_text()) {
-                Ok(c) => c,
+            match hotkey::Combo::parse(&u.get_hotkey_text()) {
+                Ok(combo) => apply_hotkey_combo(
+                    &u,
+                    combo,
+                    &cfg_c,
+                    &hk,
+                    &tray_w,
+                    &hotkey_error_c,
+                ),
                 Err(e) => {
                     u.set_status(e.into());
+                }
+            }
+        });
+    }
+
+    // ---- 录制快捷键：临时钩子捕获键盘组合或鼠标中键 / 侧键，结束后自动应用 ----
+    {
+        let ui_w = ui.as_weak();
+        let hk = hotkey_cell.clone();
+        let rec_slot = hotkey_record.clone();
+        let cfg_c = cfg.clone();
+        let tray_w = tray.as_weak();
+        let hotkey_error_c = hotkey_error.clone();
+        ui.on_toggle_hotkey_record(move || {
+            let Some(u) = ui_w.upgrade() else { return };
+            // 已有进行中的录制 → 这次点击是「取消」
+            if let Ok(g) = rec_slot.try_borrow() {
+                if let Some(rec) = g.as_ref() {
+                    rec.cancel();
                     return;
                 }
-            };
-            let label = combo.label();
-            // hotkey::Handle::set 是"先探后换"：新手势占不住时旧热键原样保留，
-            // 所以这里的失败提示能说"仍在用 X"，不会出现"改键失败顺便把热键弄丢"。
-            let res = match hk.borrow().as_ref() {
-                Some(h) => h.set(combo),
-                None => Err("热键线程没有启动".into()),
-            };
-            // 启动时就没占住（held=false）时说"仍用 X"是错的，那会把用户绕进去
-            let still_held = hk.borrow().as_ref().map(|h| h.held()).unwrap_or(false);
-            match res {
-                Ok(()) => {
-                    HOTKEY_LABEL.with(|h| *h.borrow_mut() = label.clone());
-                    u.set_hotkey_text(label.clone().into());
-                    set_hotkey_display(&u, &label);
-                    // 改键立即落盘：热键是高频操作，不该依赖用户再点一次"保存设置"
-                    if let Ok(mut c) = cfg_c.lock() {
-                        c.hotkey = label.clone();
-                        config::save(&c);
-                    }
-                    u.set_hotkey_error("".into());
-                    if let Ok(mut g) = hotkey_error.lock() {
-                        g.clear();
-                    }
-                    if let Some(t) = tray_w.upgrade() {
-                        t.set_tip("Multipane".into());
-                    }
-                    u.set_status(format!("分屏快捷键已改为 {label}").into());
-                }
-                Err(_) => {
-                    let still = HOTKEY_LABEL.with(|h| h.borrow().clone());
-                    let hint = hotkey_hint(combo);
-                    let msg = if still_held {
-                        format!("{hint}（仍用 {still}）")
-                    } else {
-                        hint.clone()
-                    };
-                    if let Ok(mut g) = hotkey_error.lock() {
-                        *g = msg.clone();
-                    }
-                    u.set_hotkey_error(msg.into());
-                    u.set_status(
-                        if still_held {
-                            format!("改键失败，仍使用 {still}")
-                        } else {
-                            "改键失败，当前没有可用热键".to_string()
+            }
+            // 录制期间暂停现有热键触发（注册与鼠标监听保持原样）
+            if let Some(h) = hk.borrow().as_ref() {
+                h.pause();
+            }
+            // on_end 在录制线程里调用；把界面操作留给 UI 线程的 thread_local 回调
+            let epoch = RECORD_EPOCH.fetch_add(1, Ordering::Relaxed);
+            {
+                let ui_w2 = ui_w.clone();
+                let hk2 = hk.clone();
+                let rec_slot2 = rec_slot.clone();
+                let cfg_c2 = cfg_c.clone();
+                let tray_w2 = tray_w.clone();
+                let hotkey_error2 = hotkey_error_c.clone();
+                RECORD_END.with(|slot| {
+                    *slot.borrow_mut() = Some((
+                        epoch,
+                        Rc::new(move |end: hotkey_record::RecordEnd| {
+                            let _ = rec_slot2.borrow_mut().take();
+                            let Some(u) = ui_w2.upgrade() else {
+                                // 窗口已经关闭：只负责把热键恢复
+                                if let Some(h) = hk2.borrow().as_ref() {
+                                    h.resume();
+                                }
+                                return;
+                            };
+                            u.set_hotkey_recording(false);
+                            match end {
+                                hotkey_record::RecordEnd::Captured(combo) => {
+                                    // 仍处于暂停态时应用，应用完再恢复触发
+                                    apply_hotkey_combo(
+                                        &u,
+                                        combo,
+                                        &cfg_c2,
+                                        &hk2,
+                                        &tray_w2,
+                                        &hotkey_error2,
+                                    );
+                                }
+                                hotkey_record::RecordEnd::Error(msg) => {
+                                    u.set_status(msg.into());
+                                }
+                                hotkey_record::RecordEnd::Cancelled => {}
+                            }
+                            if let Some(h) = hk2.borrow().as_ref() {
+                                h.resume();
+                            }
+                        }),
+                    ));
+                });
+            }
+            let started = hotkey_record::start(move |end| {
+                let _ = slint::invoke_from_event_loop(move || {
+                    let cb = RECORD_END.with(|slot| {
+                        let g = slot.borrow();
+                        match g.as_ref() {
+                            Some((id, f)) if *id == epoch => Some(f.clone()),
+                            _ => None,
                         }
-                        .into(),
-                    );
+                    });
+                    if let Some(f) = cb {
+                        f(end);
+                    }
+                });
+            });
+            match started {
+                Ok(rec) => {
+                    u.set_hotkey_recording(true);
+                    let _ = rec_slot.borrow_mut().replace(rec);
+                    u.set_status("正在录制快捷键…按下键盘组合或鼠标侧键 / 中键".into());
+                }
+                Err(e) => {
+                    if let Some(h) = hk.borrow().as_ref() {
+                        h.resume();
+                    }
+                    u.set_status(e.into());
                 }
             }
         });
@@ -2898,6 +3145,68 @@ fn refresh_monitors(ui: &AppWindow) {
         }
         .into(),
     );
+}
+
+/// 应用一个已解析好的热键组合：成功即写配置、刷新键帽与托盘提示；
+/// 失败保留旧热键并更新错误横幅。供「应用」按钮与录制结束共用。
+fn apply_hotkey_combo(
+    u: &AppWindow,
+    combo: hotkey::Combo,
+    cfg: &Arc<Mutex<AppConfig>>,
+    hk: &Rc<RefCell<Option<hotkey::Handle>>>,
+    tray_w: &slint::Weak<AppTray>,
+    hotkey_error: &Arc<Mutex<String>>,
+) {
+    let label = combo.label();
+    // hotkey::Handle::set 是"先探后换"：新手势占不住时旧热键原样保留，
+    // 所以这里的失败提示能说"仍在用 X"，不会出现"改键失败顺便把热键弄丢"。
+    let res = match hk.borrow().as_ref() {
+        Some(h) => h.set(combo),
+        None => Err("热键线程没有启动".into()),
+    };
+    // 启动时就没占住（held=false）时说"仍用 X"是错的，那会把用户绕进去
+    let still_held = hk.borrow().as_ref().map(|h| h.held()).unwrap_or(false);
+    match res {
+        Ok(()) => {
+            HOTKEY_LABEL.with(|h| *h.borrow_mut() = label.clone());
+            u.set_hotkey_text(label.clone().into());
+            set_hotkey_display(u, &label);
+            // 改键立即落盘：热键是高频操作，不该依赖用户再点一次"保存设置"
+            if let Ok(mut c) = cfg.lock() {
+                c.hotkey = label.clone();
+                config::save(&c);
+            }
+            u.set_hotkey_error("".into());
+            if let Ok(mut g) = hotkey_error.lock() {
+                g.clear();
+            }
+            if let Some(t) = tray_w.upgrade() {
+                t.set_tip("Multipane".into());
+            }
+            u.set_status(format!("分屏快捷键已改为 {label}").into());
+        }
+        Err(_) => {
+            let still = HOTKEY_LABEL.with(|h| h.borrow().clone());
+            let hint = hotkey_hint(combo);
+            let msg = if still_held {
+                format!("{hint}（仍用 {still}）")
+            } else {
+                hint.clone()
+            };
+            if let Ok(mut g) = hotkey_error.lock() {
+                *g = msg.clone();
+            }
+            u.set_hotkey_error(msg.into());
+            u.set_status(
+                if still_held {
+                    format!("改键失败，仍使用 {still}")
+                } else {
+                    "改键失败，当前没有可用热键".to_string()
+                }
+                .into(),
+            );
+        }
+    }
 }
 
 /// 把生效热键同步到界面：概览卡文字 + 「窗口分屏」页的键帽。

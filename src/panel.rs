@@ -468,17 +468,22 @@ const OUTSIDE_POLL_MS: u64 = 15;
 ///
 /// 用 `GetAsyncKeyState` 而不是 `WH_MOUSE_LL` 全局钩子：钩子要在安装线程跑消息泵、
 /// 每次鼠标移动都会回调进来，杀软敏感；这里只需要"按下那一刻光标在哪"，轮询足够。
-fn any_button_down() -> bool {
+fn any_button_down(ignore_vk: Option<u32>) -> bool {
     // 高字节位 = 此刻按着；低字节位 = 自上次调用以来按下过（锁存，调用即清）。
     // 只查高字节位会漏掉两次轮询之间的短点击：极快的一下（鼠标微动/触摸板轻点，
     // 可能只有 3~8ms）可能整段落在 15ms 轮询间隔里，任务栏那一下就被吞掉、
     // 界面关不掉。带锁存后只要中间按下过，这一拍必定看到，点得再快也关得掉。
     // 左右键之外中键/侧键也算「点外面」；按住不放时高字节位持续为真，
     // 下降沿判定由调用方负责，不会反复触发。
+    // `ignore_vk` 是当前生效的鼠标热键：按它由热键自己切换开关，不能同时被
+    // 当成「点了外面」先收起、再被热键回调重新打开。
     unsafe {
         [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
             .iter()
-            .any(|vk| (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8001) != 0)
+            .any(|vk| {
+                Some(vk.0 as u32) != ignore_vk
+                    && (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8001) != 0
+            })
     }
 }
 
@@ -545,15 +550,17 @@ fn start_outside_watch(st: &Rc<PickerState>) {
     st.watch_alive.replace(alive.clone());
 
     let hwnd = st.hwnd.clone();
+    // 当前生效的鼠标热键按键要跳过，否则按它时会被当成外部点击而不是热键切换。
+    let ignore_vk = crate::hotkey::mouse_trigger_vk();
     // 在 spawn 之前读：代表"唤起这一刻"的按键状态。放到线程里读也行，但那样会
     // 漏掉 spawn 到首次执行之间松开的那一次（概率极低，这里取更保守的口径）
-    let mut down_prev = any_button_down();
+    let mut down_prev = any_button_down(ignore_vk);
 
     let spawned = std::thread::Builder::new()
         .name("outside-watch".into())
         .spawn(move || {
             while alive.load(Ordering::Relaxed) {
-                let down = any_button_down();
+                let down = any_button_down(ignore_vk);
                 if down && !down_prev {
                     let raw = hwnd.load(Ordering::Relaxed);
                     if !cursor_inside_picker(raw) {

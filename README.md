@@ -36,7 +36,7 @@ Multipane 是一款面向 Windows 10/11 的多屏小工具，只专注两件最�
 | 卡片关闭窗口 | 卡片右上角 **×** 向该窗口发送关闭请求（等价于点窗口右上角 ×）：浏览器关整个窗口，多窗口程序只关这一张；确认关闭后卡片移除并补位，选择层保持打开；提权窗口走一次按需提权副本 |
 | 卡片结束进程 | 卡片右上角电源按钮（悬停/选中时显示，位于 × 左侧）或右键卡片：先在卡片内弹出二次确认层（红字警示、默认焦点在取消），确认后强制结束该窗口所属的那一个进程（`TerminateProcess`，不走保存流程、不连带子进程）；同 pid 的其它窗口卡片一并移除，选择层保持打开；系统关键进程（explorer.exe、dwm.exe 等）直接拒绝；提权窗口走一次按需提权副本 |
 | 按需提权 | 目标是管理员权限窗口时，摆放、关闭或结束进程都会弹一次 UAC，由高权限副本代劳，主程序始终保持普通权限 |
-| 热键自定义 | 「窗口分屏」页可直接改快捷键，立即生效；组合被占用时会提示可用组合，并保留旧热键 |
+| 热键自定义 | 「窗口分屏」页可手动输入或点「录制」自动识别键盘组合 / 鼠标中键 / 侧键，立即生效；组合被占用时会提示可用组合，并保留旧热键。键盘键需带修饰键，中键需带修饰键，侧键（X1/X2）可单按；录制期间暂停触发并临时拦截按键，结束后钩子立即卸载 |
 | 托盘常驻 | 左键双击打开设置（单击不响应），设置窗口首次打开居中显示在光标所在屏幕；右键菜单：打开设置 / 分屏管理 / 下一张 / 暂停·恢复 / 关于 / 退出；图标随深浅任务栏主题切换；设置/关于窗口关闭即销毁并释放内存（未保存的修改不保留） |
 | 开机自启 | 写入当前用户 `Run` 注册表项，带 `--silent` 静默进托盘 |
 | 配置持久化 | `%AppData%\Multipane\config.json` 原子写入；首次启动默认暂停轮播，不擅自改动现有壁纸 |
@@ -54,7 +54,7 @@ Multipane 是一款面向 Windows 10/11 的多屏小工具，只专注两件最�
 
 ## 安装
 
-1. 从 [Releases](https://github.com/Ar-yolo/multipane/releases) 下载 `Multipane-v1.3.4-win-x64.zip`。
+1. 从 [Releases](https://github.com/Ar-yolo/multipane/releases) 下载 `Multipane-v1.3.5-win-x64.zip`。
 2. 解压到任意目录，双击 `multipane.exe` 即可（免安装）。
 3. 程序未做代码签名，首次运行 Windows SmartScreen 可能提示「已保护你的电脑」，点「更多信息 → 仍要运行」即可。
 
@@ -90,7 +90,7 @@ Multipane 是一款面向 Windows 10/11 的多屏小工具，只专注两件最�
 
 > release 版是 GUI 子系统，没有控制台；`--status` 这类文本输出请用 debug 构建（`cargo run -- --status`）查看。
 
-开发与自检参数（`--e2e-hotkey`、`--e2e-picker`、`--e2e-hover`、`--e2e-page`、`--e2e-close`、`--e2e-close-elevated`、`--e2e-kill`、`--e2e-motion`、`--e2e-update` 等）用于回归验证；自检截图默认输出到系统临时目录，可用环境变量 `MULTIPANE_SHOT_DIR` 指定目录。
+开发与自检参数（`--e2e-hotkey`、`--e2e-record`、`--e2e-picker`、`--e2e-hover`、`--e2e-page`、`--e2e-close`、`--e2e-close-elevated`、`--e2e-kill`、`--e2e-motion`、`--e2e-update` 等）用于回归验证；自检截图默认输出到系统临时目录，可用环境变量 `MULTIPANE_SHOT_DIR` 指定目录。
 
 ## 配置
 
@@ -146,7 +146,8 @@ src/screen.rs           GDI 截图
 src/config.rs           配置读写 + error.log
 src/autostart.rs        HKCU Run 读写
 src/single_instance.rs  命名互斥量 + 命名事件（唤醒已有窗口）
-src/hotkey.rs           全局热键（独立消息循环线程 + 可热改）
+src/hotkey.rs           全局热键（独立消息循环线程 + 可热改；鼠标热键按需 Raw Input）
+src/hotkey_record.rs    快捷键录制（录制期间临时低级键鼠钩子，结束后立即卸载）
 src/tray_menu.rs        自绘托盘菜单（子类化托盘隐藏窗口 + DWM 圆角）
 src/elevate.rs          按需提权副本（摆放管理员窗口）
 src/winutil.rs          窗口前置等 Win32 小工具
@@ -164,7 +165,7 @@ assets/                 图标与版本资源
 - **Per-Monitor V2 + 三层坐标换算**：非 DPI 感知窗口按系统 DPI 空间换算；跨 DPI 移动后按锚点纠正一次；目标窗口矩形与槽位均用物理像素。
 - **软件渲染下的圆角与无边框**：选择层为无边框窗口，通过 `SetWindowRgn` 裁出 12px 圆角，并摘除 winit 残留的标题栏样式位；子类处理 `WM_STYLECHANGING` / `WM_NCACTIVATE` / `WM_NCPAINT`，避免失焦时重绘原生标题条。
 - **缩略图回退**：`PrintWindow(PW_RENDERFULLCONTENT)` 失败或全黑时退化为「图标 + 标题」卡片，并标注「无预览 / 已最小化 / 需管理员」。
-- **热键独立线程**：`RegisterHotKey(None, ...)` 注册在线程消息队列，不挂在任何窗口上，空闲时阻塞在 `GetMessage`，CPU 占用为 0。
+- **热键独立线程**：`RegisterHotKey(None, ...)` 注册在线程消息队列，不挂在任何窗口上，空闲时阻塞在 `GetMessage`，CPU 占用为 0。鼠标热键（中键 / 侧键）只在用到时才在该线程里创建消息专用隐藏窗口并注册 Raw Input（`RIDEV_INPUTSINK`），默认键盘热键下不创建窗口、不注册监听；录制按钮也只在录制期间创建临时低级钩子线程。
 - **托盘与菜单**：Slint 托盘只暴露左键点击；右键消息通过子类化托盘隐藏窗口拦截，菜单用 Slint 自绘，圆角交给 DWM。
 
 ## 已知限制

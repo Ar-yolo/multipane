@@ -1,7 +1,7 @@
 {
-  "version": "1.3.4",
-  "notes": "许可证改为 GPL-3.0-only；选择层按钮统一胶囊、字体层级重做，「换壁纸」上线；托盘双击打开设置，首次居中。",
-  "sha256": "613902fc60fe50adbf2b45e20389c225bc3e52e0ab69efec748a801ea7617ef1",
-  "download_global": "https://github.com/Ar-yolo/multipane/releases/download/v1.3.4/Multipane-v1.3.4-win-x64.zip",
+  "version": "1.3.5",
+  "notes": "快捷键支持录制：键盘组合与鼠标侧键 / 中键均可直接按下录制并自动应用；鼠标侧键可单按触发，中键需搭配修饰键；录制中可取消，默认键盘热键保持零额外开销。",
+  "sha256": "0d9a847969b702e48e3614eb3541ba8a584da1ddea5d1a070452ee59ad114f70",
+  "download_global": "https://github.com/Ar-yolo/multipane/releases/download/v1.3.5/Multipane-v1.3.5-win-x64.zip",
   "page_global": "https://github.com/Ar-yolo/multipane/releases/latest"
 }

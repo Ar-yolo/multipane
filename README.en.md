@@ -36,7 +36,7 @@ Multipane does two things, and tries to do them well:
 | Pagination | 6 cards per page, pages for more windows, never drops a window |
 | Auto-dismiss | Closes after zones are covered or three distinct windows were placed; click outside / `Esc` / hotkey also closes |
 | On-demand elevation | Elevated target windows trigger one UAC prompt; a helper copy places, closes or kills the window while the main process stays non-elevated |
-| Custom hotkey | Change it in settings; conflict detection suggests a free combo and keeps the old hotkey working |
+| Custom hotkey | Type a combo or click Record in Settings to capture a keyboard combo, middle button or side button (X1/X2) automatically; applied immediately. Keyboard keys and the middle button need a modifier, side buttons can be pressed alone; triggering is paused and keys are swallowed only while recording, and hooks are removed as soon as it ends; conflict detection suggests a free combo and keeps the old hotkey working |
 | Tray, autostart, persistence | Double-click the tray icon to open settings (single click does nothing); the settings window opens centered on the monitor under the cursor; the right-click menu is self-drawn; HKCU `Run` autostart with `--silent`, atomic `%AppData%\Multipane\config.json`; the settings/about window is destroyed on close to release memory (unsaved edits are discarded) |
 | Manual update check | "Check for updates" in About and the tray menu: cross-checks `latest.json` against the GitHub Releases API, verifies the zip's SHA-256, downloads it, replaces the install folder and restarts; no background polling |
 
@@ -46,7 +46,7 @@ Multipane does two things, and tries to do them well:
 
 ## Install
 
-1. Download `Multipane-v1.3.4-win-x64.zip` from [Releases](https://github.com/Ar-yolo/multipane/releases).
+1. Download `Multipane-v1.3.5-win-x64.zip` from [Releases](https://github.com/Ar-yolo/multipane/releases).
 2. Extract anywhere and run `multipane.exe` (portable, no installer).
 3. The binary is not code-signed; if SmartScreen appears, choose **More info → Run anyway**.
 
