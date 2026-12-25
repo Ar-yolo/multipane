@@ -2641,9 +2641,10 @@ dependencies = [
 
 [[package]]
 name = "multipane"
-version = "1.3.3"
+version = "1.3.4"
 dependencies = [
  "image",
+ "raw-window-handle",
  "rfd",
  "serde",
  "serde_json",
@@ -4015,6 +4016,7 @@ dependencies = [
  "i-slint-renderer-software",
  "once_cell",
  "pin-weak",
+ "raw-window-handle",
  "slint-macros",
  "vtable",
 ]

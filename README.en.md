@@ -30,14 +30,14 @@ Multipane does two things, and tries to do them well:
 | Slideshow | 1–1440 min interval, in-order or shuffled |
 | Wallpaper master switch | Turn off rotation, thumbnail clicks, tray "next", lock-screen sync; leaves the current wallpaper untouched |
 | Folder & thumbnails | Custom folder, optional recursive scan, virtualized thumbnail grid that reflows with window width |
-| Window picker | `Ctrl+Alt+Space`; live thumbnails; hover a card to reveal per-monitor zone buttons (full / two halves); click the card body for main-screen full screen |
+| Window picker | `Ctrl+Alt+Space`; live thumbnails; hover a card to reveal per-monitor zone buttons (full / two halves); click the card body for main-screen full screen; the green **"换壁纸"** button on the right switches to the next wallpaper without closing the picker (works while paused too); click the window-count pill at the top left to toggle the shortcut/operation tips (the old `?` button is merged into it); all header controls are 30px-high capsules |
 | Close from card | The **×** at a card's top-right asks that window to close (same as clicking its own ×): browsers close the whole window, multi-window apps close just that window; the card is removed and the picker stays open; elevated windows use the on-demand helper |
 | Kill process from card | The power button on a hovered/selected card (left of **×**), or a right-click on the card, opens an in-card confirmation (red warning, focus on Cancel); confirming force-terminates only the process owning that window (`TerminateProcess`, no save flow, no child tree) and removes all cards of the same pid while the picker stays open; system-critical processes (explorer.exe, dwm.exe, …) are refused; elevated windows use the on-demand helper |
 | Pagination | 6 cards per page, pages for more windows, never drops a window |
 | Auto-dismiss | Closes after zones are covered or three distinct windows were placed; click outside / `Esc` / hotkey also closes |
 | On-demand elevation | Elevated target windows trigger one UAC prompt; a helper copy places, closes or kills the window while the main process stays non-elevated |
 | Custom hotkey | Change it in settings; conflict detection suggests a free combo and keeps the old hotkey working |
-| Tray, autostart, persistence | Self-drawn tray menu, HKCU `Run` autostart with `--silent`, atomic `%AppData%\Multipane\config.json`; the settings/about window is destroyed on close to release memory (unsaved edits are discarded) |
+| Tray, autostart, persistence | Double-click the tray icon to open settings (single click does nothing); the settings window opens centered on the monitor under the cursor; the right-click menu is self-drawn; HKCU `Run` autostart with `--silent`, atomic `%AppData%\Multipane\config.json`; the settings/about window is destroyed on close to release memory (unsaved edits are discarded) |
 | Manual update check | "Check for updates" in About and the tray menu: cross-checks `latest.json` against the GitHub Releases API, verifies the zip's SHA-256, downloads it, replaces the install folder and restarts; no background polling |
 
 | Picker (hover reveals zones) | Pagination |
@@ -46,7 +46,7 @@ Multipane does two things, and tries to do them well:
 
 ## Install
 
-1. Download `Multipane-v1.3.3-win-x64.zip` from [Releases](https://github.com/Ar-yolo/multipane/releases).
+1. Download `Multipane-v1.3.4-win-x64.zip` from [Releases](https://github.com/Ar-yolo/multipane/releases).
 2. Extract anywhere and run `multipane.exe` (portable, no installer).
 3. The binary is not code-signed; if SmartScreen appears, choose **More info → Run anyway**.
 
@@ -71,6 +71,6 @@ cargo build --release
 
 ## License
 
-Licensed under **MIT OR Apache-2.0**, at your option. See [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).
+Licensed under **GPL-3.0-only** (GNU General Public License v3.0) — see [LICENSE](LICENSE). This applies to **v1.3.4** and later; v1.3.3 and earlier remain available under MIT OR Apache-2.0 as originally published.
 
-The UI is built with [Slint](https://slint.dev) under the Slint Royalty-free 2.0 license; the Slint badge in the About panel must be kept.
+The UI is built with [Slint](https://slint.dev) under its GPL-3.0 option; the Slint badge remains in the About panel as attribution.

@@ -1030,7 +1030,7 @@ fn copy_replace_atomic(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 /// 新版本 exe 以 `--apply-update <old_pid> <install_dir> <src_dir> [--silent] [--no-restart]` 启动。
-/// 等旧进程退出 → 把 staging 里的 multipane.exe / 使用说明.txt 覆盖到安装目录 → 重启新版本。
+/// 等旧进程退出 → 把 staging 里的 multipane.exe / 使用说明.txt / LICENSE 覆盖到安装目录 → 重启新版本。
 pub fn run_apply_update(args: &[String]) -> i32 {
     if args.len() < 3 {
         return apply_fail("更新参数不完整。", 3);
@@ -1055,7 +1055,7 @@ pub fn run_apply_update(args: &[String]) -> i32 {
     if !exe_src.is_file() {
         return apply_fail("更新包内缺少主程序。", 3);
     }
-    for name in ["multipane.exe", "使用说明.txt"] {
+    for name in ["multipane.exe", "使用说明.txt", "LICENSE"] {
         let src = src_dir.join(name);
         if !src.is_file() {
             if name == "multipane.exe" {
@@ -1182,6 +1182,7 @@ pub fn e2e_update() -> i32 {
         fs::copy(std::env::current_exe().map_err(|e| e.to_string())?, &relay_exe)
             .map_err(|e| e.to_string())?;
         fs::write(relay_src.join("使用说明.txt"), b"test-note").map_err(|e| e.to_string())?;
+        fs::write(relay_src.join("LICENSE"), b"test-license").map_err(|e| e.to_string())?;
         let install_dir = root.join("install");
         fs::create_dir_all(&install_dir).map_err(|e| e.to_string())?;
         fs::write(install_dir.join("multipane.exe"), b"old-exe").map_err(|e| e.to_string())?;
@@ -1212,6 +1213,10 @@ pub fn e2e_update() -> i32 {
         let note = fs::read(install_dir.join("使用说明.txt")).map_err(|e| e.to_string())?;
         if note != b"test-note" {
             return Err("使用说明未覆盖".into());
+        }
+        let lic = fs::read(install_dir.join("LICENSE")).map_err(|e| e.to_string())?;
+        if lic != b"test-license" {
+            return Err("LICENSE 未覆盖".into());
         }
         println!("[4] relay replace ok: {a} bytes");
         Ok(format!("v{} sha256={}", info.latest_version, info.sha256))

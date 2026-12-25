@@ -365,6 +365,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let raw = st.hwnd.load(std::sync::atomic::Ordering::Relaxed);
                     if raw != 0 {
                         Ok(windows::Win32::Foundation::HWND(raw as *mut core::ffi::c_void))
+                    } else if let Some(h) = window::slint_window_hwnd(&p.window()) {
+                        Ok(h)
                     } else {
                         // 标题 + pid 双条件，同标题的另一个实例不会被误抓
                         window::find_own_window(panel::PICKER_TITLE).ok_or(())
@@ -1527,9 +1529,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let tray = AppTray::new()?;
             tray.show()?;
 
+            let next_calls = Rc::new(Cell::new(0u32));
+            {
+                let calls = next_calls.clone();
+                st.set_next_wallpaper(Rc::new(move || {
+                    calls.set(calls.get() + 1);
+                    Ok(())
+                }));
+            }
+
             let menu_w = menu.as_weak();
             let p_w = p.as_weak();
             let st_c = st.clone();
+            let next_calls_c = next_calls.clone();
             let then: Rc<dyn Fn()> = Rc::new(move || {
                 if let Some(h) = tray_menu::tray_window() {
                     println!("fake right click = {}", tray_menu::post_fake_right_click(h));
@@ -1537,16 +1549,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let menu_w = menu_w.clone();
                 let p_w = p_w.clone();
                 let st_c = st_c.clone();
+                let next_calls_c = next_calls_c.clone();
                 slint::Timer::single_shot(Duration::from_millis(600), move || {
                     if let Some(m) = menu_w.upgrade() {
                         m.invoke_open_manager();
                     }
                     if let Some(g) = p_w.upgrade() {
+                        // 「换壁纸」：触发回调后应调用注入动作并进入短暂成功反馈
+                        g.invoke_next_wallpaper();
                         println!(
-                            "选择层卡片={} targets={} status=「{}」",
+                            "选择层卡片={} targets={} status=「{}」 换壁纸calls={} flash={}",
                             g.get_cards().row_count(),
                             st_c.targets.borrow().len(),
-                            g.get_status()
+                            g.get_status(),
+                            next_calls_c.get(),
+                            g.get_next_flash()
                         );
                         let _ = g.hide();
                     }
@@ -1846,6 +1863,26 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
     // 占着不放的是 Slint 软缓冲表面与字体缓存。改成与选择层 PickerHost 同样的
     // 「关闭即销毁、下次打开重建」后，关掉设置窗口就回到冷启动水平。
     let picker_host = panel::PickerHost::new();
+    // 选择层「换壁纸」按钮：手动切换下一张壁纸（暂停轮播时也生效，只受「启用壁纸」总开关约束）。
+    // 真正切换交给调度器异步执行，选择层保持打开；错误原因由面板写进底栏状态条。
+    {
+        let cfg_c = cfg.clone();
+        let sched_c = sched.clone();
+        picker_host.set_next_wallpaper(Rc::new(move || {
+            let (enabled, folder) = {
+                let c = cfg_c.lock().map_err(|_| "读取配置失败".to_string())?;
+                (c.wallpaper_enabled, c.folder.trim().to_string())
+            };
+            if !enabled {
+                return Err("壁纸功能已关闭 · 先在设置里启用壁纸".into());
+            }
+            if folder.is_empty() {
+                return Err("还没设置壁纸文件夹 · 先在设置里选择文件夹".into());
+            }
+            sched_c.next_manual();
+            Ok(())
+        }));
+    }
     let update_state = Arc::new(Mutex::new(UpdateUiState::new()));
     let hotkey_cell: Rc<RefCell<Option<hotkey::Handle>>> = Rc::new(RefCell::new(None));
     let hotkey_error: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
@@ -1896,7 +1933,9 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
         let sched_c = sched.clone();
         tray.on_next_now(move || sched_c.next_now());
     }
-    // ---- 托盘图标点击：双击立即打开设置，单击 380ms 后打开（判定窗口内不来第二次就算单击） ----
+    // ---- 托盘图标左键：仅双击打开设置窗口，单击不做任何反应 ----
+    // SystemTrayIcon 的 clicked 两次点击都会触发：第一下只计数，第二下在系统双击
+    // 时间窗内到来才算双击；单击超过窗口就自动清零，避免把两次慢速单击拼成双击。
     {
         let click_state = Arc::new(Mutex::new((0u8, 0u64)));
         tray.on_tray_clicked(move || {
@@ -1907,26 +1946,21 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
                 (st.0, st.1)
             };
             if count >= 2 {
-                // 双击：立即打开，并取消单击的延迟任务
                 if let Ok(mut st) = click_state.lock() {
                     st.0 = 0;
                 }
                 request_open_settings(-1);
             } else {
                 let st = click_state.clone();
+                let wait = unsafe {
+                    windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime()
+                }
+                .clamp(250, 800);
                 std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(380));
-                    let single = {
-                        let Ok(mut st) = st.lock() else { return };
-                        if st.1 == seq && st.0 == 1 {
-                            st.0 = 0;
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if single {
-                        request_open_settings(-1);
+                    std::thread::sleep(std::time::Duration::from_millis(wait as u64));
+                    let Ok(mut st) = st.lock() else { return };
+                    if st.1 == seq && st.0 == 1 {
+                        st.0 = 0;
                     }
                 });
             }
@@ -2923,19 +2957,67 @@ fn taskbar_is_light() -> bool {
 /// 抽成函数是因为它有两个调用点：正常启动，和"热键被占用，静默启动也要把人叫出来"。
 fn show_settings_window(ui: &AppWindow) {
     refresh_monitors(ui);
+    // 只有本次新建的窗口才居中：已经开着时再点「打开设置」只置前，不把用户
+    // 自己拖过的位置挪走。
+    let first_show = !ui.window().is_visible();
+    if first_show {
+        // show 之前先按系统 DPI 估个居中位置交给 Slint：原生窗口一建出来就在屏幕
+        // 中央附近，不会先闪一下系统默认位置再跳过来（稍后 30ms 再按实际外框校准）。
+        let sf = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() } as f32 / 96.0;
+        let w = (DEFAULT_WIN_W * sf).round() as i32;
+        let h = (DEFAULT_WIN_H * sf).round() as i32;
+        if let Some((x, y)) = winutil::center_pos_on_cursor_monitor(w, h) {
+            ui.window().set_position(slint::PhysicalPosition::new(x, y));
+        }
+    }
     if let Err(e) = ui.show() {
         config::log_line(&format!("show settings failed: {e}"));
         return;
     }
-    let ui_size = ui.as_weak();
-    slint::Timer::single_shot(Duration::from_millis(30), move || {
-        if let Some(u) = ui_size.upgrade() {
-            let Some(hwnd) = window::find_own_window(APP_TITLE) else {
-                return;
-            };
-            u.window().set_size(wanted_physical_size(hwnd));
+    if first_show {
+        // 句柄已经就绪（多数情况 show 后同步建好）就当场设尺寸+居中，避免首帧
+        // 先在默认位置露一下；还没建好则由下面的 30ms 定时补上。
+        if let Some(hwnd) = window::slint_window_hwnd(&ui.window()) {
+            ui.window().set_size(wanted_physical_size(hwnd));
+            winutil::center_on_cursor_monitor(hwnd);
         }
-    });
+        // 原生窗口在 show 之后才建出来：先等句柄出现设好目标尺寸并居中一次，
+        // set_size 生效后再按实际外框补一次居中（系统边框宽度算在里面才正）。
+        let ui_size = ui.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(30), move || {
+            if let Some(u) = ui_size.upgrade() {
+                let Some(hwnd) = window::slint_window_hwnd(&u.window())
+                    .or_else(|| window::find_own_window(APP_TITLE))
+                else {
+                    return;
+                };
+                u.window().set_size(wanted_physical_size(hwnd));
+                winutil::center_on_cursor_monitor(hwnd);
+            }
+        });
+        let ui_center = ui.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(90), move || {
+            if let Some(u) = ui_center.upgrade() {
+                if let Some(hwnd) = window::slint_window_hwnd(&u.window())
+                    .or_else(|| window::find_own_window(APP_TITLE))
+                {
+                    winutil::center_on_cursor_monitor(hwnd);
+                }
+            }
+        });
+    } else {
+        let ui_size = ui.as_weak();
+        slint::Timer::single_shot(Duration::from_millis(30), move || {
+            if let Some(u) = ui_size.upgrade() {
+                let Some(hwnd) = window::slint_window_hwnd(&u.window())
+                    .or_else(|| window::find_own_window(APP_TITLE))
+                else {
+                    return;
+                };
+                u.window().set_size(wanted_physical_size(hwnd));
+            }
+        });
+    }
     winutil::bring_to_front(APP_TITLE);
 }
 

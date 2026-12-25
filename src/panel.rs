@@ -10,15 +10,17 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{mpsc, Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use slint::{
     ComponentHandle, Image, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, VecModel,
 };
 use windows::Win32::Foundation::{HWND, LRESULT, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
-use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
+};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect, IsHungAppWindow};
 
 use crate::p_hotkey_label;
 use crate::{
@@ -161,12 +163,6 @@ pub(crate) struct ZoneAction {
     pub primary: bool,
 }
 
-/// 每帧抓几张缩略图。
-///
-/// 抓图是同步 GDI，单张 10~100ms。一次抓完六张，热键按下去要愣半秒才见界面；
-/// 每帧两张则是"先出界面、缩略图随后长出来"，第一帧就能点。
-const THUMBS_PER_FRAME: usize = 2;
-
 /// 选择层的运行时状态。
 ///
 /// 卡片顺序与 `targets` 一一对应：Slint 那边只有标题和缩略图，
@@ -194,9 +190,6 @@ pub(crate) struct PickerState {
     /// 第几次唤起。延时收起靠它作废：收起后马上重开，上一轮的定时器
     /// 不能把新一轮收掉。
     pub(crate) session: Cell<u64>,
-    /// 分帧填缩略图的节拍器。收起 / 重开都要先 stop：
-    /// 上一轮的 tick 往已经清空的 model 里写会越界。
-    fill: slint::Timer,
     /// 当前页的卡片模型。留着这份引用是为了「关掉一张卡」时能就地 `remove` 那一行，
     /// 其余卡片的缩略图不丢不重抓；翻页 / 重渲染时整体替换，收起时置空。
     cards: RefCell<Option<Rc<VecModel<PickerCard>>>>,
@@ -217,6 +210,11 @@ pub(crate) struct PickerState {
     /// 收起后的回调。常驻模式（[`PickerHost`]）用它摘掉窗口强引用，让 Slint/winit
     /// 连同原生窗口和渲染表面一起释放；自检入口不设，保持隐藏常驻。
     on_hide: RefCell<Option<Rc<dyn Fn()>>>,
+    /// 「换壁纸」按钮的动作，由主程序注入（返回 `Ok` 表示已提交切换，`Err` 为展示给用户的
+    /// 拒绝原因）。选择层本身不该知道调度器/配置，所以走回调注入；未注入时视为不可用。
+    next_wallpaper: RefCell<Option<Rc<dyn Fn() -> Result<(), String>>>>,
+    /// 上次点「换壁纸」的时刻，用于 300ms 连点节流（防止一次误触连切多张）。
+    next_click_last: Cell<Option<Instant>>,
 }
 
 impl PickerState {
@@ -230,14 +228,20 @@ impl PickerState {
             zones: RefCell::new(Vec::new()),
             placed: RefCell::new(Vec::new()),
             session: Cell::new(0),
-            fill: slint::Timer::default(),
             cards: RefCell::new(None),
             watch_alive: RefCell::new(Arc::new(AtomicBool::new(false))),
             watch_gen: Cell::new(0),
             elevating: Cell::new(false),
             thumb_scale: Cell::new(1.0),
             on_hide: RefCell::new(None),
+            next_wallpaper: RefCell::new(None),
+            next_click_last: Cell::new(None),
         }
+    }
+
+    /// 注入「换壁纸」的具体动作（返回 `Ok` 表示已提交切换，`Err` 为展示原因）。
+    pub(crate) fn set_next_wallpaper(&self, cb: Rc<dyn Fn() -> Result<(), String>>) {
+        *self.next_wallpaper.borrow_mut() = Some(cb);
     }
 
     /// 安装本次会话的区域定义（唤起 / 自检各调一次）。必须先于 `reset`。
@@ -364,7 +368,71 @@ pub(crate) fn zone_rows_of(actions: &[ZoneAction]) -> Vec<ZoneRow> {
         .collect()
 }
 
+/// 后台抓一张缩略图的任务（只装 Send 数据：句柄以 isize 传递）。
+#[derive(Clone, Copy)]
+struct ThumbJob {
+    /// 发起时的会话号：收起再重开后会变，回传结果按它作废。
+    session: u64,
+    /// 发起时的页码：翻页后旧结果作废。
+    page: usize,
+    hwnd: isize,
+    scale: f32,
+}
+
+/// 抓图线程池的投递端，首次唤起选择层时才启动（两条线程，平时阻塞等活、零唤醒）。
+static THUMB_TX: OnceLock<mpsc::Sender<ThumbJob>> = OnceLock::new();
+
+/// 为什么把抓图挪到后台线程：`PrintWindow` 是同步跨进程调用，目标窗口卡死或响应慢时，
+/// 会把整个 UI 线程钉在里面 —— 这时「点外面收起」的回调虽然已经投递到事件循环，
+/// 却排不上队执行（实测遇到无响应窗口时，点任务栏后要等它退出才关得掉，可拖住 7 秒
+/// 甚至无限期），表现就是点了外面/任务栏关不掉。抓图慢只该让某张卡晚点出图，
+/// 不该冻住整个界面。两条线程分担：一张卡住时另一条还能继续补其它缩略图。
+fn thumb_sender() -> &'static mpsc::Sender<ThumbJob> {
+    THUMB_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<ThumbJob>();
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        for n in 0..2 {
+            let rx = rx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("thumb-worker-{n}"))
+                .spawn(move || loop {
+                    // 只在取任务时持锁；抓图（可能卡住）必须在锁外
+                    let job = {
+                        let Ok(g) = rx.lock() else { return };
+                        match g.recv() {
+                            Ok(j) => j,
+                            Err(_) => return,
+                        }
+                    };
+                    let thumb = unsafe {
+                        let hwnd = HWND(job.hwnd as *mut core::ffi::c_void);
+                        // 已经无响应的窗口直接跳过：抓也抓不到，还可能把线程一直卡住
+                        if IsHungAppWindow(hwnd).as_bool() {
+                            None
+                        } else {
+                            picker::snapshot(hwnd, job.scale)
+                        }
+                    };
+                    let _ = slint::invoke_from_event_loop(move || {
+                        THUMB_DONE.with(|f| {
+                            if let Some(cb) = f.borrow().as_ref() {
+                                let cb = cb.clone();
+                                cb(job, thumb);
+                            }
+                        });
+                    });
+                });
+        }
+        tx
+    })
+}
+
 thread_local! {
+    /// 抓图线程把结果投递回 UI 线程后，在这里执行真正的卡片更新。
+    /// 参数：(任务, 缩略图)。任务自带会话号/页码/句柄，过期结果由回调自行丢弃。
+    static THUMB_DONE: RefCell<
+        Option<Rc<dyn Fn(ThumbJob, Option<SharedPixelBuffer<Rgba8Pixel>>)>>,
+    > = const { RefCell::new(None) };
     /// 热键线程不能直接碰 Slint 组件（不是 Send），所以回调里只做一件事：
     /// 投递一个**空闭包**到事件循环，真正的工作在这里注册的回调上执行。
     static PICKER_FIRE: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
@@ -401,20 +469,28 @@ const OUTSIDE_POLL_MS: u64 = 15;
 /// 用 `GetAsyncKeyState` 而不是 `WH_MOUSE_LL` 全局钩子：钩子要在安装线程跑消息泵、
 /// 每次鼠标移动都会回调进来，杀软敏感；这里只需要"按下那一刻光标在哪"，轮询足够。
 fn any_button_down() -> bool {
+    // 高字节位 = 此刻按着；低字节位 = 自上次调用以来按下过（锁存，调用即清）。
+    // 只查高字节位会漏掉两次轮询之间的短点击：极快的一下（鼠标微动/触摸板轻点，
+    // 可能只有 3~8ms）可能整段落在 15ms 轮询间隔里，任务栏那一下就被吞掉、
+    // 界面关不掉。带锁存后只要中间按下过，这一拍必定看到，点得再快也关得掉。
+    // 左右键之外中键/侧键也算「点外面」；按住不放时高字节位持续为真，
+    // 下降沿判定由调用方负责，不会反复触发。
     unsafe {
-        let l = GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16;
-        let r = GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16;
-        (l & 0x8000) != 0 || (r & 0x8000) != 0
+        [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
+            .iter()
+            .any(|vk| (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8001) != 0)
     }
 }
 
 /// 光标此刻是否落在选择层窗口内。
 ///
-/// 取不到句柄或光标位置时一律返回 `true`（当成"在里面"）—— 宁可少关一次，
-/// 也不能因为查询失败把用户刚打开的界面吞掉。
+/// 句柄还没落定（Slint 在 `show()` 之后的下一个事件循环才建原生窗口）或句柄已失效时
+/// 一律按「不在里面」处理：那时屏幕上根本还没有可点的选择层，此刻的点击只可能落在外部，
+/// 应该把刚打开的界面收掉。以前这里返回 `true`，快速重开时窗口刚映射那几十毫秒内
+/// 点任务栏会被当成「点在界面内」吞掉，表现为点任务栏关不掉。
 fn cursor_inside_picker(raw: isize) -> bool {
     if raw == 0 {
-        return true;
+        return false;
     }
     unsafe {
         let mut pt = POINT::default();
@@ -423,10 +499,27 @@ fn cursor_inside_picker(raw: isize) -> bool {
         }
         let mut r = RECT::default();
         if GetWindowRect(HWND(raw as *mut core::ffi::c_void), &mut r).is_err() {
-            return true;
+            return false;
         }
         pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
     }
+}
+
+/// 把 `PickerState::hwnd` 对齐到当前 Slint 窗口实例的真实 HWND。
+///
+/// 必须每次向 Slint 的 Window 要句柄：常驻宿主在收起时会销毁旧窗口、下次唤起重建，
+/// 快速重开时 `show()` 后原生窗口还没建出来，句柄会晚一两拍才出现；同时按标题
+/// `FindWindow` 又可能撞上正在销毁的旧窗口。这里只在 Slint 给出的句柄非空时更新，
+/// 不退回按标题查找（那正是旧窗口错位的来源）。返回当前可用的句柄（0 表示还没有）。
+fn sync_picker_hwnd(p: &PickerWindow, st: &Rc<PickerState>) -> isize {
+    let Some(h) = window::slint_window_hwnd(&p.window()) else {
+        return st.hwnd.load(Ordering::Relaxed);
+    };
+    let raw = h.0 as isize;
+    if st.hwnd.load(Ordering::Relaxed) != raw {
+        st.hwnd.store(raw, Ordering::Relaxed);
+    }
+    raw
 }
 
 /// 开始监听"点击选择层外面"。
@@ -456,15 +549,11 @@ fn start_outside_watch(st: &Rc<PickerState>) {
     // 漏掉 spawn 到首次执行之间松开的那一次（概率极低，这里取更保守的口径）
     let mut down_prev = any_button_down();
 
-    // 64KB 栈足够：线程体只有几个 Win32 调用和一个闭包投递
     let spawned = std::thread::Builder::new()
         .name("outside-watch".into())
-        .stack_size(64 * 1024)
         .spawn(move || {
             while alive.load(Ordering::Relaxed) {
                 let down = any_button_down();
-                // 句柄可能还没落定（首次 show 后 find_own_window 有落空窗口），
-                // 那时 cursor_inside_picker 按"在里面"处理，等同于本拍不动作
                 if down && !down_prev {
                     let raw = hwnd.load(Ordering::Relaxed);
                     if !cursor_inside_picker(raw) {
@@ -512,11 +601,13 @@ pub(crate) fn set_fire_callback(cb: Rc<dyn Fn()>) {
 }
 
 pub(crate) fn wire_picker(p: &PickerWindow, st: Rc<PickerState>) {
-    // 窗口在 Slint 构造时就已建好：尽早摘掉系统标题栏样式并装好 STYLECHANGING
-    // 过滤，常驻实例首次唤起前就已经是没有原生标题条的窗口（找不到时
-    // apply_picker_rect 里还会再兜一次）。
-    if let Some(h) = window::find_own_window(PICKER_TITLE) {
-        strip_picker_frame(h);
+    // 尽早记下真实 HWND 并摘掉系统标题栏样式。Slint 的窗口按需创建：刚 new 出来时
+    // 还没有原生 HWND（要等到 show 之后的下一次事件循环），这时留空，由 picker_open
+    // 的快速重试在句柄出现的第一拍补上。不要按标题找：重建期间会撞上尚未销毁的旧窗口。
+    if sync_picker_hwnd(p, &st) != 0 {
+        if let Some(h) = window::slint_window_hwnd(&p.window()) {
+            strip_picker_frame(h);
+        }
     }
     // 关窗只隐藏不销毁：下次唤起省掉重建窗口的开销
     p.window()
@@ -595,6 +686,31 @@ pub(crate) fn wire_picker(p: &PickerWindow, st: Rc<PickerState>) {
             render_page(&g, &st_c);
             // 最后一页可能只有一行卡片：窗口高度跟着行数变，翻页后重新居中
             fit_picker_to_monitor(&g, &st_c);
+        });
+    }
+    {
+        // 「换壁纸」按钮：切换下一张壁纸，选择层保持打开
+        let p_w = p.as_weak();
+        let st_c = st.clone();
+        p.on_next_wallpaper(move || {
+            if !st_c.open.get() {
+                return;
+            }
+            if let Some(g) = p_w.upgrade() {
+                picker_next_wallpaper(&g, &st_c);
+            }
+        });
+    }
+    {
+        // 后台抓图线程回填缩略图：收起/翻页后的迟到结果由 apply_thumb_result 按
+        // open / session / page 与句柄核对后丢弃，这里不需要再持有窗口组件
+        let st_c = st.clone();
+        THUMB_DONE.with(|f| {
+            *f.borrow_mut() = Some(Rc::new(
+                move |job: ThumbJob, thumb: Option<SharedPixelBuffer<Rgba8Pixel>>| {
+                    apply_thumb_result(&st_c, job, thumb);
+                },
+            ));
         });
     }
     {
@@ -752,8 +868,6 @@ fn render_page(p: &PickerWindow, st: &Rc<PickerState>) {
             .collect()
     };
 
-    // 先停掉上一页可能还在跑的抓图节拍器，再换模型，避免旧回调往新模型越界写
-    st.fill.stop();
     let model = Rc::new(VecModel::from(rows));
     p.set_cards(model.clone().into());
     *st.cards.borrow_mut() = Some(model);
@@ -772,7 +886,7 @@ pub(crate) fn picker_open(p: &PickerWindow, st: &Rc<PickerState>) {
     //
     // v0.4.1 及以前是先 `collect`（六次同步 PrintWindow）再 `show`，热键按下去
     // 要 100~300ms 才见界面 —— 注释里写着"先显示，缩略图随后填"，代码是反的。
-    // 现在首帧只剩枚举成本，缩略图由 start_thumb_fill 在两三帧内补齐。
+    // 现在首帧只剩枚举成本，缩略图由后台抓图线程随后补齐。
     //
     // 枚举**不截断**：超过一页（6 张）的窗口通过翻页查看，不再丢弃。
     let targets = picker::list_targets(usize::MAX);
@@ -788,8 +902,9 @@ pub(crate) fn picker_open(p: &PickerWindow, st: &Rc<PickerState>) {
     st.reset();
     st.elevating.set(false);
     p.set_confirm_index(-1);
+    p.set_next_flash(false);
+    st.next_click_last.set(None);
     st.session.set(st.session.get() + 1);
-    st.fill.stop();
 
     p.set_zone_rows(ModelRc::new(VecModel::from(rows_slint)));
     // 渲染第 1 页（同时设置 page / page_count / total_windows 并启动缩略图填充）
@@ -801,7 +916,7 @@ pub(crate) fn picker_open(p: &PickerWindow, st: &Rc<PickerState>) {
         p.set_status("没有可摆放的窗口：先把目标程序打开，再按热键".into());
         p.set_status_error(true);
     } else {
-        // 空闲时不写说明文案（操作规则统一收在右上角 ? 气泡里），底栏整行不出现；
+        // 空闲时不写说明文案（操作规则统一收在窗口数胶囊展开的操作提示里），底栏整行不出现；
         // 出错/授权/已摆放等运行反馈仍会通过 set_status 临时把底栏顶出来。
         p.set_status("".into());
         p.set_status_error(false);
@@ -809,95 +924,122 @@ pub(crate) fn picker_open(p: &PickerWindow, st: &Rc<PickerState>) {
 
     // 先把隐藏窗口挪到目标位置并剥掉帧样式：Slint 的 show() 会先预渲染首帧再映射窗口，
     // 等 show 之后再 SetWindowPos 会让窗口先在默认级联位置闪一帧（实测十几毫秒）。
-    if let Some(h) = window::find_own_window(PICKER_TITLE) {
-        st.hwnd.store(h.0 as isize, Ordering::Relaxed);
-        strip_picker_frame(h);
+    let raw = sync_picker_hwnd(p, st);
+    if raw != 0 {
+        strip_picker_frame(windows::Win32::Foundation::HWND(
+            raw as *mut core::ffi::c_void,
+        ));
     }
     if let Ok(mon) = display::pick("cursor").or_else(|_| display::pick("primary")) {
         let (x, y) = picker_origin(p, st, &mon);
         p.window().set_position(slint::PhysicalPosition::new(x, y));
     }
     let _ = p.show();
-    fit_picker_to_monitor(p, st);
     st.open.set(true);
-    // 句柄由 fit_picker_to_monitor 落定后才知道；用已知句柄置前，不走按标题
-    // FindWindow + ShowWindow(SW_SHOWNORMAL) 那条路（会把被系统压小的窗口还原成错误尺寸）
+    fit_picker_to_monitor(p, st);
+    // 句柄已存在（窗口预先建好了）就直接置前；句柄晚一拍才出现的快路径由
+    // fit_picker_to_monitor 的重试在拿到句柄后补置前，不走按标题 FindWindow +
+    // ShowWindow(SW_SHOWNORMAL) 那条路（会把被系统压小的窗口还原成错误尺寸）。
     let raw = st.hwnd.load(Ordering::Relaxed);
     if raw != 0 {
         winutil::bring_hwnd_to_front(windows::Win32::Foundation::HWND(
             raw as *mut core::ffi::c_void,
         ));
-    } else {
-        winutil::bring_to_front(PICKER_TITLE);
     }
     // 打开即开始监听"点外面关闭"。放在置前之后：句柄由 fit_picker_to_monitor 落定，
     // 早于它开监听会让命中测试拿到 0 号句柄（那一路按"在里面"处理，等于不生效）。
     start_outside_watch(st);
 }
 
-/// 分帧抓缩略图往卡片里填。
+/// 把当前页缺缩略图的卡片投递给后台抓图线程，结果由 [`THUMB_DONE`] 异步回填。
 ///
-/// 为什么不在 open 里一次抓完：`PrintWindow` 是同步的，一张 10~100ms。抓六张
-/// 期间事件循环完全停摆，用户看到的是"按了热键没反应"。改成每帧两张，
-/// 界面已经画出来了，缩略图逐个出现，操作可以立刻开始。
-fn start_thumb_fill(p: &PickerWindow, st: &Rc<PickerState>) {
+/// 以前是在 UI 线程里开 16ms 节拍器每拍同步抓两张（`PrintWindow`），目标窗口一卡，
+/// 整个界面连同「点外面收起」一起被冻住；现在 UI 线程只投任务，不再被任何抓图拖住。
+/// 最小化窗口没有画面，直接落成「已最小化」，不占后台线程。
+fn start_thumb_fill(_p: &PickerWindow, st: &Rc<PickerState>) {
     let sess = st.session.get();
-    // 固定这一轮抓图对应的页码：翻页后 render_page 会重新 start，
-    // 旧回调即便迟到也会因为 page 对不上而自行作废
     let page = st.page.get();
     let base = page * PICKER_PAGE_SIZE;
-    let p_w = p.as_weak();
-    let st_c = st.clone();
-    let next = Rc::new(Cell::new(0usize));
+    let scale = st.thumb_scale.get();
+    let Some(cards) = st.cards.borrow().clone() else {
+        return;
+    };
+    let tx = thumb_sender();
+    let count = cards.row_count().min(PICKER_PAGE_SIZE);
+    for i in 0..count {
+        // 已有图或已有提示（无预览/需管理员/已最小化…）的不重复抓
+        let attempted = cards
+            .row_data(i)
+            .map(|c| c.has_thumb || !c.note.is_empty())
+            .unwrap_or(true);
+        if attempted {
+            continue;
+        }
+        let info = {
+            let targets = st.targets.borrow();
+            match targets.get(base + i) {
+                Some(t) => t.clone(),
+                None => continue,
+            }
+        };
+        if info.iconic {
+            let siblings = cards.row_data(i).map(|c| c.siblings).unwrap_or(0);
+            cards.set_row_data(i, make_row(&info, None, false, siblings));
+            continue;
+        }
+        let _ = tx.send(ThumbJob {
+            session: sess,
+            page,
+            hwnd: info.hwnd.0 as isize,
+            scale,
+        });
+    }
+}
 
-    st.fill.start(
-        slint::TimerMode::Repeated,
-        Duration::from_millis(16),
-        move || {
-            let Some(g) = p_w.upgrade() else {
-                st_c.fill.stop();
-                return;
-            };
-            // 已经收起、换了新会话、或已经翻到别页：这一轮作废
-            if !st_c.open.get() || st_c.session.get() != sess || st_c.page.get() != page {
-                st_c.fill.stop();
-                return;
-            }
-            let cards = g.get_cards();
-            for _ in 0..THUMBS_PER_FRAME {
-                let i = next.get();
-                // 收起时 cards 已被替换成空 model，越界写入会 panic
-                if i >= cards.row_count() {
-                    st_c.fill.stop();
-                    return;
-                }
-                next.set(i + 1);
-                // 这一行已经抓过了（有图，或抓完写了「无预览 / 已最小化 / 需管理员」之类提示）：
-                // 关闭其它卡片后重启节拍器时跳过它，保留已有缩略图，只补还没抓到的。
-                let attempted = cards
-                    .row_data(i)
-                    .map(|c| c.has_thumb || !c.note.is_empty())
-                    .unwrap_or(false);
-                if attempted {
-                    continue;
-                }
-                // borrow 只活在语句里，避免和 picker_place 的 borrow_mut 打架
-                let info = st_c.targets.borrow().get(base + i).cloned();
-                let Some(info) = info else {
-                    st_c.fill.stop();
-                    return;
-                };
-                // 最小化的窗口没有画面，不必浪费一次 PrintWindow
-                if info.iconic {
-                    continue;
-                }
-                let thumb = picker::snapshot(info.hwnd, st_c.thumb_scale.get());
-                // 同进程窗口数在渲染页时就定好了，抓图替换行时沿用旧值
-                let siblings = cards.row_data(i).map(|c| c.siblings).unwrap_or(0);
-                cards.set_row_data(i, make_row(&info, thumb, false, siblings));
-            }
-        },
-    );
+/// 抓图结果回到 UI 线程：按会话/页码/句柄核对后写进对应卡片。
+///
+/// 抓图期间可能翻过页、收起重开、或（从卡片 × 关了别的窗口导致行挪位，
+/// 所以用句柄在当前页里重新定位，下标对不上就丢弃；已有结果的卡不覆盖。
+fn apply_thumb_result(
+    st: &Rc<PickerState>,
+    job: ThumbJob,
+    thumb: Option<SharedPixelBuffer<Rgba8Pixel>>,
+) {
+    if !st.open.get() || st.session.get() != job.session || st.page.get() != job.page {
+        return;
+    }
+    let base = job.page * PICKER_PAGE_SIZE;
+    let (i, info) = {
+        let targets = st.targets.borrow();
+        let end = (base + PICKER_PAGE_SIZE).min(targets.len());
+        if base >= end {
+            return;
+        }
+        match targets[base..end]
+            .iter()
+            .position(|t| t.hwnd.0 as isize == job.hwnd)
+        {
+            Some(i) => (i, targets[base + i].clone()),
+            None => return,
+        }
+    };
+    let Some(cards) = st.cards.borrow().clone() else {
+        return;
+    };
+    if i >= cards.row_count() {
+        return;
+    }
+    // 已有结果（抓图/提示）就不覆盖，防止重复投递或关闭卡片后的迟到结果把
+    // 已回填好的行改回占位
+    let attempted = cards
+        .row_data(i)
+        .map(|c| c.has_thumb || !c.note.is_empty())
+        .unwrap_or(true);
+    if attempted {
+        return;
+    }
+    let siblings = cards.row_data(i).map(|c| c.siblings).unwrap_or(0);
+    cards.set_row_data(i, make_row(&info, thumb, false, siblings));
 }
 
 pub(crate) fn picker_hide(p: &PickerWindow, st: &Rc<PickerState>) {
@@ -907,8 +1049,6 @@ pub(crate) fn picker_hide(p: &PickerWindow, st: &Rc<PickerState>) {
     st.open.set(false);
     st.elevating.set(false);
     p.set_confirm_index(-1);
-    // 先停两个节拍器再换 model：反过来的话下一帧 tick 可能落到已清空的 model 上
-    st.fill.stop();
     // 轮询线程不 join：它在 UI 线程上等，要白卡满一个 15ms 周期才回来。
     // 存活位置假之后线程下一拍自己退出，那条线程此时最多再跑一次 sleep。
     st.watch_alive.borrow().store(false, Ordering::Relaxed);
@@ -927,6 +1067,50 @@ pub(crate) fn picker_hide(p: &PickerWindow, st: &Rc<PickerState>) {
     let hook = st.on_hide.borrow().clone();
     if let Some(f) = hook {
         f();
+    }
+}
+
+/// 点「换壁纸」：切换下一张壁纸，选择层保持打开。
+///
+/// 确认层打开或正在等 UAC 授权时不响应（与其它操作按钮同一套屏蔽口径）；
+/// 300ms 节流防止手抖连点一次切过多张。成功时按钮短暂高亮「已换」约 0.8 秒，
+/// 失败（壁纸总开关关闭/未选文件夹）把原因写进状态栏。
+fn picker_next_wallpaper(p: &PickerWindow, st: &Rc<PickerState>) {
+    if st.elevating.get() || p.get_confirm_index() >= 0 {
+        return;
+    }
+    let now = Instant::now();
+    if let Some(last) = st.next_click_last.get() {
+        if now.duration_since(last) < Duration::from_millis(300) {
+            return;
+        }
+    }
+    st.next_click_last.set(Some(now));
+
+    let res = match st.next_wallpaper.borrow().as_ref() {
+        Some(cb) => cb(),
+        None => Err("壁纸切换暂不可用".to_string()),
+    };
+    match res {
+        Ok(()) => {
+            p.set_next_flash(true);
+            let p_w = p.as_weak();
+            let st_c = st.clone();
+            let sess = st.session.get();
+            slint::Timer::single_shot(Duration::from_millis(800), move || {
+                if st_c.session.get() != sess {
+                    return;
+                }
+                if let Some(g) = p_w.upgrade() {
+                    g.set_next_flash(false);
+                }
+            });
+        }
+        Err(msg) => {
+            p.set_next_flash(false);
+            p.set_status_error(true);
+            p.set_status(msg.into());
+        }
     }
 }
 
@@ -1002,6 +1186,11 @@ impl PickerHost {
         }
     }
 
+    /// 注入「换壁纸」的具体动作（主程序在创建宿主后调用一次）。
+    pub(crate) fn set_next_wallpaper(&self, cb: Rc<dyn Fn() -> Result<(), String>>) {
+        self.state.set_next_wallpaper(cb);
+    }
+
     pub(crate) fn open(&self) {
         match self.ensure() {
             Ok(p) => picker_open(&p, &self.state),
@@ -1033,13 +1222,53 @@ fn fit_picker_to_monitor(p: &PickerWindow, st: &Rc<PickerState>) {
             Err(_) => return,
         },
     };
-    apply_picker_rect(p, st, &mon);
-    // 首帧之后 Slint 会把窗口归位到它自己的 preferred 位置，补一次
+    let ready = apply_picker_rect(p, st, &mon);
+    // Native window is created lazily by Slint/winit on the next event-loop turn after
+    // show(), so the HWND can be missing right now. Retry every 4ms until it appears
+    // (strip frame + position + bring to front immediately), then do one final pass
+    // 60ms later to counter Slint restoring its preferred position on the first frame.
+    // 初始就绪时这一拍直接作为 60ms 后的收尾检查；否则先以 4ms 重试直到建窗
+    schedule_picker_rect(p, st, mon, if ready { 60 } else { 4 }, ready, 0);
+}
+
+/// 安排一次选择层矩形校正。
+///
+/// * `final_pass` 为真表示这是句柄就绪后的收尾检查（Slint 首帧归位后兜底），做完就停；
+/// * 否则若句柄仍未出现（原生窗口还没建好），继续以 4ms 间隔重试，最多等 240ms；
+/// * 句柄一出现立刻剥帧样式并补一次置前（快速重开时 picker_open 里还拿不到句柄）。
+fn schedule_picker_rect(
+    p: &PickerWindow,
+    st: &Rc<PickerState>,
+    mon: display::Monitor,
+    delay_ms: u64,
+    final_pass: bool,
+    elapsed_ms: u64,
+) {
     let p_w = p.as_weak();
     let st_c = st.clone();
-    slint::Timer::single_shot(Duration::from_millis(60), move || {
-        if let Some(g) = p_w.upgrade() {
-            apply_picker_rect(&g, &st_c, &mon);
+    slint::Timer::single_shot(Duration::from_millis(delay_ms), move || {
+        if !st_c.open.get() {
+            return;
+        }
+        let Some(g) = p_w.upgrade() else { return };
+        let had_hwnd = st_c.hwnd.load(Ordering::Relaxed) != 0;
+        let ready = apply_picker_rect(&g, &st_c, &mon);
+        let raw = st_c.hwnd.load(Ordering::Relaxed);
+        if ready && raw != 0 && !had_hwnd {
+            // 句柄是这一拍才出现的：窗口刚被建出来，补一次置前（不按标题查找，
+            // 避免抓到正在销毁的旧窗口）
+            winutil::bring_hwnd_to_front(HWND(raw as *mut core::ffi::c_void));
+        }
+        if final_pass {
+            return;
+        }
+        let next_elapsed = elapsed_ms + delay_ms;
+        if ready {
+            // 句柄已就绪：60ms 后再做一次收尾检查（Slint 首帧归位后兜底）
+            schedule_picker_rect(&g, &st_c, mon, 60, true, next_elapsed);
+        } else if next_elapsed < 240 {
+            // 原生窗口还没建出来：4ms 后重试
+            schedule_picker_rect(&g, &st_c, mon, 4, false, next_elapsed);
         }
     });
 }
@@ -1071,16 +1300,13 @@ fn picker_origin(p: &PickerWindow, st: &Rc<PickerState>, mon: &display::Monitor)
     )
 }
 
-fn apply_picker_rect(p: &PickerWindow, st: &Rc<PickerState>, mon: &display::Monitor) {
-    if st.hwnd.load(Ordering::Relaxed) == 0 {
-        // 标题 + pid 双条件：同标题的另一个实例不会被误抓（v0.4.1 踩过这个坑）
-        if let Some(h) = window::find_own_window(PICKER_TITLE) {
-            st.hwnd.store(h.0 as isize, Ordering::Relaxed);
-        }
-    }
-    let raw = st.hwnd.load(Ordering::Relaxed);
+fn apply_picker_rect(p: &PickerWindow, st: &Rc<PickerState>, mon: &display::Monitor) -> bool {
+    // 每次都向 Slint 窗口确认当前真实 HWND（重建后会变），不能用旧值凑合
+    let live = window::slint_window_hwnd(&p.window());
+    let ready = live.is_some();
+    let raw = sync_picker_hwnd(p, st);
     if raw == 0 {
-        return;
+        return false;
     }
     let hwnd = windows::Win32::Foundation::HWND(raw as *mut core::ffi::c_void);
     // 每次定位前确保系统标题栏样式已摘掉：winit 会在 hide/show/flag 变化时
@@ -1120,11 +1346,13 @@ fn apply_picker_rect(p: &PickerWindow, st: &Rc<PickerState>, mon: &display::Moni
     // 定位/改高之后按实际物理尺寸重设圆角区域：翻页改高、跨屏 DPI 变化、
     // 首次显示都走这里；60ms 重试会再补一次，避免 set_size 尚未生效时算错半径。
     apply_picker_region(hwnd);
+    ready
 }
 
 /// 底栏出现/消失导致高度变化时的原地伸缩：只改高度、保持窗口顶部位置不动
 /// （不重新居中，避免错误/授权提示冒出时窗口上下乱跳）。宽度固定且水平居中，x 不变。
 fn refit_picker_height(p: &PickerWindow, st: &Rc<PickerState>) {
+    let _ = sync_picker_hwnd(p, st);
     let logical_h = picker_logical_height(p, st);
     let win = p.window();
     let sf = win.scale_factor();
@@ -1781,12 +2009,11 @@ fn remove_pid_targets(p: &PickerWindow, st: &Rc<PickerState>, pid: u32) -> usize
 /// `idx` 是全量下标（已含页偏移）。
 ///
 /// 只在被删的卡位于当前页时动 model 的那一行（其余卡片保留已有缩略图，
-/// 节拍器重启后只补还没抓到的）；整页清空或页码越界才整页重渲染。
+/// 重新投递抓图后只补还没抓到的）；整页清空或页码越界才整页重渲染。
 /// 窗口高度可能从两行变一行，所以最后统一重新居中一次。
 fn remove_target(p: &PickerWindow, st: &Rc<PickerState>, idx: usize) {
     let page = st.page.get();
     let base = page * PICKER_PAGE_SIZE;
-    st.fill.stop();
     if idx < st.targets.borrow().len() {
         st.targets.borrow_mut().remove(idx);
     }

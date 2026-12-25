@@ -830,6 +830,25 @@ pub fn activate(hwnd: HWND) {
     }
 }
 
+/// 取 Slint 窗口自己的原生 HWND。
+///
+/// 选择层「收起即销毁、下次唤起重建」后，同一进程里会短暂同时存在旧窗口（正等待销毁）
+/// 与新窗口，二者标题都是「分屏管理」。靠 [`find_own_window`] 按标题找可能抓到旧窗口：
+/// 帧样式剥到旧句柄上、位置也设给旧句柄，新窗口带着系统标题栏出现在默认级联位置，
+/// 而且 `PickerState::hwnd` 指向已销毁窗口后，外部点击命中测试失败 —— 表现为重新打开后
+/// 带原生标题栏、点任务栏/外面收不起来。Slint 的 raw-window-handle 特性直接返回
+/// 这个 Window 对象的 HWND，不存在歧义。
+pub fn slint_window_hwnd(win: &slint::Window) -> Option<HWND> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let handle = win.window_handle();
+    match handle.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(w) => {
+            Some(HWND(w.hwnd.get() as *mut core::ffi::c_void))
+        }
+        _ => None,
+    }
+}
+
 /// 按标题在本进程的窗口里找句柄。
 ///
 /// 早先直接用 `FindWindowW(None, title)`：双实例运行时（托盘常驻那份 + 命令行自检那份）

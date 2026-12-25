@@ -16,6 +16,8 @@ pub type AppliedFn = Arc<dyn Fn(String) + Send + Sync>;
 
 enum Cmd {
     Next,
+    /// 手动「下一张」：暂停轮播时也允许换图（只受总开关约束）
+    NextManual,
     Apply(PathBuf),
     Pause(bool),
     /// 总开关切换后的计时重置（开关值本身由调用方写入 cfg）
@@ -40,7 +42,11 @@ impl Scheduler {
                     let wait = deadline.saturating_duration_since(Instant::now());
                     match rx.recv_timeout(wait) {
                         Ok(Cmd::Next) => {
-                            fire(&cfg, &worker, &on_applied);
+                            fire(&cfg, &worker, &on_applied, false);
+                            deadline = Instant::now() + interval;
+                        }
+                        Ok(Cmd::NextManual) => {
+                            fire(&cfg, &worker, &on_applied, true);
                             deadline = Instant::now() + interval;
                         }
                         Ok(Cmd::Apply(p)) => {
@@ -67,7 +73,7 @@ impl Scheduler {
                             deadline = Instant::now() + interval;
                         }
                         Err(RecvTimeoutError::Timeout) => {
-                            fire(&cfg, &worker, &on_applied);
+                            fire(&cfg, &worker, &on_applied, false);
                             deadline = Instant::now() + interval;
                         }
                         Err(RecvTimeoutError::Disconnected) => break,
@@ -88,6 +94,11 @@ impl Scheduler {
 
     pub fn next_now(&self) {
         self.send(Cmd::Next);
+    }
+
+    /// 手动切换下一张：定时轮播暂停时仍然生效，只受「启用壁纸」总开关约束。
+    pub fn next_manual(&self) {
+        self.send(Cmd::NextManual);
     }
 
     pub fn apply_specific(&self, path: PathBuf) {
@@ -116,7 +127,7 @@ fn interval_of(cfg: &Arc<Mutex<AppConfig>>) -> Duration {
     Duration::from_secs(minutes.clamp(1, 1440) * 60)
 }
 
-fn fire(cfg: &Arc<Mutex<AppConfig>>, worker: &Arc<StaWorker>, on_applied: &AppliedFn) {
+fn fire(cfg: &Arc<Mutex<AppConfig>>, worker: &Arc<StaWorker>, on_applied: &AppliedFn, manual: bool) {
     let snap = {
         let Ok(c) = cfg.lock() else { return };
         (
@@ -128,8 +139,8 @@ fn fire(cfg: &Arc<Mutex<AppConfig>>, worker: &Arc<StaWorker>, on_applied: &Appli
             c.wallpaper_enabled,
         )
     };
-    // 暂停 / 总开关关闭：定时轮播不动作。手动入口另由 apply_one 兜底拦截。
-    if snap.3 || !snap.5 {
+    // 暂停 / 总开关关闭：定时轮播不动作；手动入口只看总开关（apply_one 里还有兜底）。
+    if (!manual && snap.3) || !snap.5 {
         return;
     }
     let files = scanner::scan(&snap.0, snap.1);
