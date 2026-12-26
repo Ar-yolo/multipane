@@ -1,13 +1,17 @@
-//! 手动检查更新 + 自替换安装（zip 绿色分发，方案 B）。
+//! 检查更新 + 自替换安装（zip 绿色分发，方案 B）。
 //!
-//! 机制参考 Octans 的更新器：
-//!  - 双源核验：仓库根 `latest.json`（raw，免 API 限流）+ GitHub Releases API（asset digest）；
-//!    手动检查同时查两源，版本号相同但 SHA-256 不一致即拒绝更新（防更新源未同步）
+//! 机制参考 Octans / mioclip 的更新器：
+//!  - 清单签名：仓库根 `latest.json` 带 Ed25519 签名（`signature` 字段），公钥内置 exe；
+//!    镜像只作传输通道，验签通过才认可版本与下载地址 / SHA-256
+//!  - 线路回退：`gh-proxy.com` → `gh-proxy.org` → GitHub 官方（可在设置里改成直连优先）；
+//!    清单与安装包都按同一顺序尝试，失败 / 验签失败 / SHA-256 不一致自动换下一条线路
+//!  - 双源核验：官方 GitHub Releases API（asset digest）仍会对照检查；API 不可用时以已验签清单为准
 //!  - WinHTTP 运行时 `LoadLibraryW("winhttp.dll")`，不进入静态导入表，空闲零驻留
 //!  - 下载到临时目录：核对 Content-Length + zip 魔数 + 大小 + SHA-256（纯 Rust 实现），
 //!    再校验 zip 目录结构后解压，确认 exe 的 PE 头
 //!  - 安装：新 exe 以 `--apply-update` 接力，等旧进程退出后原子替换原安装目录并重启
 
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde_json::Value;
 use std::ffi::c_void;
 use std::fs::{self, File};
@@ -33,6 +37,17 @@ const MANIFEST_URL: &str = "https://raw.githubusercontent.com/Ar-yolo/multipane/
 const API_URL: &str = "https://api.github.com/repos/Ar-yolo/multipane/releases/latest";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// 更新清单验签公钥（Ed25519，32 字节十六进制）。私钥离线保存、不入库；
+/// 发版签名见 `tools/sign-manifest.py`。替换密钥需要同时更新这里与签名文件。
+const UPDATE_PUBLIC_KEY_HEX: &str =
+    "9cd423004978679de39fc0bc308ce9e2fe3759ff3c7d1902083cce5001f40d98";
+/// 加速镜像前缀（按顺序尝试），官方 GitHub 在末尾兜底。
+const MIRROR_PREFIXES: &[(&str, &str)] = &[
+    ("gh-proxy.com", "https://gh-proxy.com/"),
+    ("gh-proxy.org", "https://gh-proxy.org/"),
+];
+pub const OFFICIAL_SOURCE: &str = "GitHub";
+
 #[derive(Clone, Debug)]
 pub struct UpdateInfo {
     pub latest_version: String,
@@ -40,6 +55,8 @@ pub struct UpdateInfo {
     pub sha256: String,
     pub download_url: String,
     pub has_update: bool,
+    /// 本次清单实际走通的线路名（镜像域名或 "GitHub"）。
+    pub source: String,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -591,11 +608,31 @@ fn github_hosts(host: &str) -> bool {
     )
 }
 
+fn is_mirror_host(host: &str) -> bool {
+    MIRROR_PREFIXES.iter().any(|(name, _)| *name == host)
+}
+
+/// 清单允许的主机：GitHub raw 与两个固定镜像（镜像 302 回 raw 也放行）。
+fn manifest_hosts(host: &str) -> bool {
+    host == "raw.githubusercontent.com" || is_mirror_host(host)
+}
+
 fn download_hosts(host: &str) -> bool {
     host == "github.com"
         || host == "objects.githubusercontent.com"
         || host == "release-assets.githubusercontent.com"
         || host.ends_with(".githubusercontent.com")
+        || is_mirror_host(host)
+}
+
+/// 线路顺序：镜像优先（默认）或官方直连优先，另一组始终作为兜底排后面。
+fn route_order(mirror_first: bool) -> Vec<(&'static str, &'static str)> {
+    let official = (OFFICIAL_SOURCE, "");
+    if mirror_first {
+        vec![MIRROR_PREFIXES[0], MIRROR_PREFIXES[1], official]
+    } else {
+        vec![official, MIRROR_PREFIXES[0], MIRROR_PREFIXES[1]]
+    }
 }
 
 fn http_get_text(
@@ -671,7 +708,57 @@ fn clean_notes(raw: &str, max_chars: usize) -> String {
     out.chars().take(max_chars).collect()
 }
 
-fn parse_manifest(text: &str) -> Result<ParsedSource, String> {
+fn decode_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    let b = s.trim().as_bytes();
+    if b.len() != N * 2 {
+        return None;
+    }
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    }
+    let mut out = [0u8; N];
+    for i in 0..N {
+        out[i] = (val(b[i * 2])? << 4) | val(b[i * 2 + 1])?;
+    }
+    Some(out)
+}
+
+/// 与 tools/sign-manifest.py 约定的签名负载：只覆盖影响安装安全与展示的字段，
+/// 任何字段被镜像篡改都会验签失败。
+fn manifest_payload(version: &str, sha256: &str, download_url: &str, raw_notes: &str) -> Vec<u8> {
+    format!(
+        "multipane-update-v1\n{version}\n{}\n{download_url}\n{raw_notes}\n",
+        sha256.to_ascii_uppercase()
+    )
+    .into_bytes()
+}
+
+fn verify_manifest_signature(
+    version: &str,
+    sha256: &str,
+    download_url: &str,
+    raw_notes: &str,
+    sig_hex: &str,
+) -> Result<(), String> {
+    let key_bytes: [u8; 32] =
+        decode_hex(UPDATE_PUBLIC_KEY_HEX).ok_or("内置更新公钥格式错误".to_string())?;
+    let key = VerifyingKey::from_bytes(&key_bytes).map_err(|_| "内置更新公钥无效".to_string())?;
+    let sig_bytes: [u8; 64] =
+        decode_hex(sig_hex).ok_or_else(|| "更新清单签名格式不正确".to_string())?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    let payload = manifest_payload(version, sha256, download_url, raw_notes);
+    key.verify(&payload, &sig)
+        .map_err(|_| "更新清单签名校验失败".to_string())
+}
+
+/// 解析清单。正常路径 `require_signature = true` 强制验签；`--check-update <mock_url>`
+/// 自检允许未签名清单，但带 `signature` 字段时依然会校验。
+fn parse_manifest(text: &str, require_signature: bool) -> Result<ParsedSource, String> {
     let v: Value = serde_json::from_str(text).map_err(|e| format!("更新清单解析失败：{e}"))?;
     let version = v
         .get("version")
@@ -697,7 +784,15 @@ fn parse_manifest(text: &str) -> Result<ParsedSource, String> {
     if download_url != expected_asset_url(&version) {
         return Err("更新清单下载地址不合规".into());
     }
-    let notes = clean_notes(v.get("notes").and_then(Value::as_str).unwrap_or(""), 160);
+    let raw_notes = v.get("notes").and_then(Value::as_str).unwrap_or("");
+    match v.get("signature").and_then(Value::as_str).map(str::trim) {
+        Some(sig) if !sig.is_empty() => {
+            verify_manifest_signature(&version, &sha256, &download_url, raw_notes, sig)?
+        }
+        _ if require_signature => return Err("更新清单缺少签名".into()),
+        _ => {}
+    }
+    let notes = clean_notes(raw_notes, 160);
     Ok(ParsedSource {
         version,
         notes,
@@ -762,7 +857,7 @@ fn parse_release_api(text: &str) -> Result<ParsedSource, String> {
     })
 }
 
-fn finish_source(p: ParsedSource) -> Result<UpdateInfo, String> {
+fn finish_source(p: ParsedSource, source: &str) -> Result<UpdateInfo, String> {
     if compare_semver(&p.version, CURRENT_VERSION) < 0 {
         return Err("更新源尚未同步，请稍后重试。".into());
     }
@@ -773,62 +868,86 @@ fn finish_source(p: ParsedSource) -> Result<UpdateInfo, String> {
         sha256: p.sha256,
         download_url: p.download_url,
         has_update,
+        source: source.to_string(),
     })
 }
 
 /// 检查更新。`custom_manifest_url` 仅供自检/调试指向本地 mock 清单；
-/// 正常路径同时核验 raw latest.json 与 GitHub Releases API。
-pub fn check_updates(custom_manifest_url: Option<&str>) -> Result<UpdateInfo, String> {
+/// 正常路径按来源偏好依次尝试镜像 / 官方清单（强制验签），再与 GitHub Releases API 核对。
+pub fn check_updates(
+    custom_manifest_url: Option<&str>,
+    mirror_first: bool,
+) -> Result<UpdateInfo, String> {
     let headers = format!(
         "User-Agent: Multipane/{CURRENT_VERSION}\r\nAccept: application/json\r\n"
     );
     if let Some(url) = custom_manifest_url {
         let txt = http_get_text(url, &headers, &|_| true, 256 * 1024)?;
-        let p = parse_manifest(&txt)?;
-        return finish_source(p);
+        let p = parse_manifest(&txt, false)?;
+        return finish_source(p, OFFICIAL_SOURCE);
     }
-    let m = http_get_text(MANIFEST_URL, &headers, &github_hosts, 256 * 1024)
-        .and_then(|t| parse_manifest(&t));
-    let a = http_get_text(API_URL, &headers, &github_hosts, 512 * 1024)
+
+    // 1) 清单：逐条线路尝试，验签通过才接受。镜像返回被篡改内容会在这里被拒并回退下一条。
+    let mut manifest: Option<(&'static str, ParsedSource)> = None;
+    let mut last_manifest_err = String::new();
+    for (name, prefix) in route_order(mirror_first) {
+        let url = format!("{prefix}{MANIFEST_URL}");
+        match http_get_text(&url, &headers, &manifest_hosts, 256 * 1024)
+            .and_then(|t| parse_manifest(&t, true))
+        {
+            Ok(p) => {
+                manifest = Some((name, p));
+                break;
+            }
+            Err(e) => {
+                config::log_line(&format!("update: 清单线路 {name} 不可用：{e}"));
+                last_manifest_err = e;
+            }
+        }
+    }
+    // 2) 官方 GitHub Releases API：仍作为对照源；镜像清单已验签，API 不可用时不阻塞
+    let api = http_get_text(API_URL, &headers, &github_hosts, 512 * 1024)
         .and_then(|t| parse_release_api(&t));
-    if let Err(e) = &m {
-        config::log_line(&format!("update: latest.json 源不可用：{e}"));
-    }
-    if let Err(e) = &a {
+    if let Err(e) = &api {
         config::log_line(&format!("update: GitHub API 源不可用：{e}"));
     }
-    let chosen = match (m, a) {
-        (Ok(m), Ok(a)) => {
+    let chosen = match (manifest, api) {
+        (Some((ms, m)), Ok(a)) => {
             if m.version == a.version {
                 if !m.sha256.eq_ignore_ascii_case(&a.sha256) {
                     return Err("更新源校验码不一致，请稍后重试。".into());
                 }
-                if m.notes.is_empty() { a } else { m }
+                if m.notes.is_empty() {
+                    (a, OFFICIAL_SOURCE)
+                } else {
+                    (m, ms)
+                }
             } else if compare_semver(&m.version, &a.version) >= 0 {
-                m
+                (m, ms)
             } else {
-                a
+                (a, OFFICIAL_SOURCE)
             }
         }
-        (Ok(m), Err(_)) => m,
-        (Err(_), Ok(a)) => a,
-        (Err(_), Err(_)) => return Err("检查更新失败，请检查网络后重试。".into()),
+        (Some((ms, m)), Err(_)) => (m, ms),
+        (None, Ok(a)) => (a, OFFICIAL_SOURCE),
+        (None, Err(_)) => {
+            config::log_line(&format!("update: 所有清单线路均不可用（最后原因：{last_manifest_err}）"));
+            return Err("检查更新失败，请检查网络后重试。".into());
+        }
     };
-    finish_source(chosen)
+    finish_source(chosen.0, chosen.1)
 }
 
 // ===================== 下载 / 解压 / 校验 =====================
 
-pub fn download_zip(
-    info: &UpdateInfo,
+fn download_route_once(
+    api: &WinHttp,
+    url: &str,
     dest: &Path,
+    expected_sha256: &str,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u32),
 ) -> Result<(), String> {
-    if info.download_url != expected_asset_url(&info.latest_version) {
-        return Err("下载地址不合规".into());
-    }
-    let api = WinHttp::load()?;
     let mut file = File::create(dest).map_err(|e| format!("无法创建临时文件：{e}"))?;
     let mut first = [0u8; 4];
     let mut first_len = 0usize;
@@ -859,8 +978,8 @@ pub fn download_zip(
         Ok(())
     };
     let res = http_get(
-        &api,
-        &info.download_url,
+        api,
+        url,
         None,
         &download_hosts,
         Some(cancel),
@@ -886,13 +1005,46 @@ pub fn download_zip(
         let _ = fs::remove_file(dest);
         return Err("下载的文件不是有效的更新包。".into());
     }
-    progress(96);
     let actual = sha256_file(dest)?;
-    if !actual.eq_ignore_ascii_case(&info.sha256) {
+    if !actual.eq_ignore_ascii_case(expected_sha256) {
         let _ = fs::remove_file(dest);
         return Err("安装包 SHA-256 校验失败，已停止更新。".into());
     }
+    progress(96);
     Ok(())
+}
+
+/// 按来源偏好逐条线路下载安装包：失败、不完整、zip 异常或 SHA-256 不符都会删掉半成品
+/// 并回退下一条线路；全部失败才把最后的错误抛给界面。
+pub fn download_zip(
+    info: &UpdateInfo,
+    dest: &Path,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u32),
+    mirror_first: bool,
+) -> Result<(), String> {
+    if info.download_url != expected_asset_url(&info.latest_version) {
+        return Err("下载地址不合规".into());
+    }
+    let api = WinHttp::load()?;
+    let mut last_err = String::from("下载失败");
+    for (name, prefix) in route_order(mirror_first) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("已取消".into());
+        }
+        let url = format!("{prefix}{}", info.download_url);
+        match download_route_once(&api, &url, dest, &info.sha256, cancel, progress) {
+            Ok(()) => {
+                config::log_line(&format!("update: 安装包下载完成 via {name}"));
+                return Ok(());
+            }
+            Err(e) => {
+                config::log_line(&format!("update: 下载线路 {name} 不可用：{e}"));
+                last_err = e;
+            }
+        }
+    }
+    Err(last_err)
 }
 
 fn tar_exe() -> PathBuf {
@@ -1123,17 +1275,18 @@ pub fn cleanup_stale_temp() {
 
 /// `--check-update [manifest_url]`：检查更新并打印结果。
 pub fn cli_check(custom_url: Option<&str>) -> i32 {
-    match check_updates(custom_url) {
+    let mirror_first = config::load().mirror_first();
+    match check_updates(custom_url, mirror_first) {
         Ok(info) => {
             if info.has_update {
                 println!(
-                    "available latest={} sha256={} notes={}",
-                    info.latest_version, info.sha256, info.notes
+                    "available latest={} sha256={} source={} notes={}",
+                    info.latest_version, info.sha256, info.source, info.notes
                 );
             } else {
                 println!(
-                    "uptodate current={} latest={} sha256={}",
-                    CURRENT_VERSION, info.latest_version, info.sha256
+                    "uptodate current={} latest={} sha256={} source={}",
+                    CURRENT_VERSION, info.latest_version, info.sha256, info.source
                 );
             }
             0
@@ -1156,8 +1309,12 @@ pub fn e2e_update() -> i32 {
         std::process::id()
     ));
     let result = (|| -> Result<String, String> {
-        let info = check_updates(None)?;
-        println!("[1] metadata ok: latest={} updatable={}", info.latest_version, info.has_update);
+        let mirror_first = config::load().mirror_first();
+        let info = check_updates(None, mirror_first)?;
+        println!(
+            "[1] metadata ok: latest={} updatable={} source={}",
+            info.latest_version, info.has_update, info.source
+        );
         fs::create_dir_all(&root).map_err(|e| e.to_string())?;
         let zip = root.join("update.zip");
         let cancel = AtomicBool::new(false);
@@ -1168,7 +1325,7 @@ pub fn e2e_update() -> i32 {
                 println!("[2] downloading {pct}%");
             }
         };
-        download_zip(&info, &zip, &cancel, &mut cb)?;
+        download_zip(&info, &zip, &cancel, &mut cb, mirror_first)?;
         println!("[2] download + sha256 ok");
         let staging = root.join("staging");
         let staged_exe = extract_and_validate(&zip, &info.latest_version, &staging)?;

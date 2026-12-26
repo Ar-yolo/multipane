@@ -1,7 +1,8 @@
 {
-  "version": "1.3.5",
-  "notes": "快捷键支持录制：键盘组合与鼠标侧键 / 中键均可直接按下录制并自动应用；鼠标侧键可单按触发，中键需搭配修饰键；录制中可取消，默认键盘热键保持零额外开销。",
-  "sha256": "0d9a847969b702e48e3614eb3541ba8a584da1ddea5d1a070452ee59ad114f70",
-  "download_global": "https://github.com/Ar-yolo/multipane/releases/download/v1.3.5/Multipane-v1.3.5-win-x64.zip",
-  "page_global": "https://github.com/Ar-yolo/multipane/releases/latest"
+  "version": "1.3.6",
+  "notes": "更新通道升级：清单增加 Ed25519 签名并新增镜像加速线路（gh-proxy.com → gh-proxy.org → GitHub，可在「关于」页切换为 GitHub 直连优先）；新增「启动时自动检查更新」开关（默认关闭，发现新版本只提示不自动安装）；「关于」页改为左右两卡居中布局，发现新版本时托盘菜单顶部显示入口。",
+  "sha256": "e974197083ca8d4d5f4faa253b3a6faca5a8f98fa3e5ad92f3efb8f287b0be42",
+  "download_global": "https://github.com/Ar-yolo/multipane/releases/download/v1.3.6/Multipane-v1.3.6-win-x64.zip",
+  "page_global": "https://github.com/Ar-yolo/multipane/releases/latest",
+  "signature": "7677bdb5f02b54499eb9d9d3aa6755338b731ebc1209dcb1bf3669db01d03c25bc2734d44739a383555a48a082f75f712e38b14afbc5e278d91d1aad82db860b"
 }

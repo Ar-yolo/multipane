@@ -131,6 +131,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let out = args.get(1).cloned().unwrap_or_else(|| "menu.png".into());
             let menu = TrayMenu::new()?;
             sync_menu(&menu, false, true);
+            // 可选第二参数 "update"：模拟检查到新版本，验证顶部「发现新版本」入口布局
+            if args.get(2).map(|s| s == "update").unwrap_or(false) {
+                menu.set_has_update(true);
+                menu.set_update_label("发现新版本 v1.3.6…".into());
+            }
             let st = Rc::new(MenuState {
                 hwnd: Cell::new(0),
                 open: Cell::new(false),
@@ -1939,6 +1944,8 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
     tray.set_taskbar_light(taskbar_is_light());
     // 自绘托盘菜单提前创建：设置里的「启用壁纸」开关要同步它的置灰状态
     let menu = Rc::new(TrayMenu::new()?);
+    // 更新检查完成时（可能设置窗口没开）用它同步托盘菜单里的「发现新版本」入口
+    TRAY_MENU.with(|t| *t.borrow_mut() = Some(menu.as_weak()));
 
     // 设置窗口「打开时创建、关闭即释放」：后台线程不能缓存旧窗口的 Weak，
     // 统一经 UiHandle 取当前窗口（窗口关闭后为 None，重新打开后指向新窗口）。
@@ -2268,6 +2275,18 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
         });
     }
     {
+        let menu_w = menu.as_weak();
+        let st = menu_state.clone();
+        let host = settings.clone();
+        menu.on_open_update(move || {
+            // 托盘顶部「发现新版本」：打开关于页（保留已检查到的版本状态，不重新发起网络请求）
+            if let Some(m) = menu_w.upgrade() {
+                menu_hide(&st, &m);
+            }
+            host.open_about();
+        });
+    }
+    {
         let tray_w = tray.as_weak();
         let menu_w = menu.as_weak();
         let st = menu_state.clone();
@@ -2360,6 +2379,11 @@ fn run_gui(silent: bool, show_about_at_start: bool) -> Result<(), Box<dyn std::e
     // 托盘隐藏窗口要等事件循环跑起来才建出来，所以在循环里重试装 hook。
     // 装不上（比如 Slint 改了内部类名）就退回原生菜单，其它功能不受影响。
     arm_hook(menu.as_weak(), menu_state.clone(), None, 40);
+
+    // 启动时自动检查更新（默认关闭）：只在配置开启时起一次性线程，延迟检查不拖慢启动
+    if cfg.lock().map(|c| c.auto_check_update).unwrap_or(false) {
+        update_schedule_auto_check(update_state.clone(), ui_handle.clone());
+    }
 
     let code = slint::run_event_loop();
     // 事件循环返回 = 进程即将退出。如果这条日志前面没有 "quit: ..."，
@@ -2568,6 +2592,8 @@ fn build_settings_window(deps: &SettingsDeps) -> Result<AppWindow, slint::Platfo
         ui.set_paused(c.paused);
         ui.set_wallpaper_enabled(c.wallpaper_enabled);
         ui.set_autostart(autostart::is_enabled());
+        ui.set_update_source(c.normalized_update_source().into());
+        ui.set_auto_check_update(c.auto_check_update);
         refresh_monitors(&ui);
         refresh_list(&ui, &c, &row_of, &active_row);
         let cur = current_path.lock().map(|p| p.clone()).unwrap_or_default();
@@ -2960,6 +2986,54 @@ fn build_settings_window(deps: &SettingsDeps) -> Result<AppWindow, slint::Platfo
             }
         });
     }
+    // ---- 关于页更新偏好：切换来源 / 启动时自动检查开关，立即落盘 ----
+    {
+        let cfg_c = cfg.clone();
+        let ui_w = ui.as_weak();
+        ui.on_update_source_picked(move |src| {
+            let normalized = if src.as_str() == "official" { "official" } else { "mirror" };
+            if let Ok(mut c) = cfg_c.lock() {
+                if c.update_source != normalized {
+                    c.update_source = normalized.to_string();
+                    config::save(&c);
+                }
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_update_source(normalized.into());
+                u.set_status(
+                    if normalized == "official" {
+                        "更新来源已设为 GitHub 直连优先"
+                    } else {
+                        "更新来源已设为加速镜像优先"
+                    }
+                    .into(),
+                );
+            }
+        });
+    }
+    {
+        let cfg_c = cfg.clone();
+        let ui_w = ui.as_weak();
+        ui.on_auto_check_toggled(move |on| {
+            if let Ok(mut c) = cfg_c.lock() {
+                if c.auto_check_update != on {
+                    c.auto_check_update = on;
+                    config::save(&c);
+                }
+            }
+            if let Some(u) = ui_w.upgrade() {
+                u.set_auto_check_update(on);
+                u.set_status(
+                    if on {
+                        "已开启启动时自动检查更新 · 下次启动起生效"
+                    } else {
+                        "已关闭启动时自动检查更新"
+                    }
+                    .into(),
+                );
+            }
+        });
+    }
 
     // ---- 应用/修改热键 ----
     {
@@ -3092,6 +3166,7 @@ fn build_settings_window(deps: &SettingsDeps) -> Result<AppWindow, slint::Platfo
     // 反映正在进行的 / 上次的更新状态（窗口重建后不丢）
     if let Ok(st) = update_state.lock() {
         update_sync_ui(&ui, &st);
+        sync_update_menu(&st);
     }
     Ok(ui)
 }
@@ -3440,6 +3515,8 @@ struct UpdateUiState {
     error: String,
     progress: i32,
     cancel: Arc<AtomicBool>,
+    /// 上次成功检查的来源与时间说明，如「通过加速镜像 gh-proxy.com 检查 · 09:52」
+    source_line: String,
 }
 
 impl UpdateUiState {
@@ -3452,8 +3529,55 @@ impl UpdateUiState {
             error: String::new(),
             progress: -1,
             cancel: Arc::new(AtomicBool::new(false)),
+            source_line: String::new(),
         }
     }
+}
+
+thread_local! {
+    /// 托盘右键菜单的弱引用：更新检查完成后（窗口可能没开）同步「发现新版本」入口
+    static TRAY_MENU: RefCell<Option<slint::Weak<TrayMenu>>> = const { RefCell::new(None) };
+}
+
+/// 本地时间 HH:MM（只用 Win32，不引入时间 crate）。
+fn local_hhmm() -> String {
+    let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    format!("{:02}:{:02}", t.wHour, t.wMinute)
+}
+
+fn update_source_line(source: &str) -> String {
+    if source == update::OFFICIAL_SOURCE {
+        format!("通过 GitHub 官方直连检查 · {}", local_hhmm())
+    } else {
+        format!("通过加速镜像 {} 检查 · {}", source, local_hhmm())
+    }
+}
+
+/// 把「发现新版本」同步到托盘右键菜单顶部入口（已进入下载/安装则收起该入口）。
+fn sync_update_menu(st: &UpdateUiState) {
+    let label = if st.phase == UP_AVAILABLE {
+        st.info
+            .as_ref()
+            .filter(|i| i.has_update)
+            .map(|i| format!("发现新版本 v{}…", i.latest_version))
+    } else {
+        None
+    };
+    TRAY_MENU.with(|cell| {
+        let Some(m) = cell.borrow().as_ref().and_then(|w| w.upgrade()) else {
+            return;
+        };
+        match label {
+            Some(text) => {
+                m.set_has_update(true);
+                m.set_update_label(text.into());
+            }
+            None => {
+                m.set_has_update(false);
+                m.set_update_label("".into());
+            }
+        }
+    });
 }
 
 /// 当前 exe 所在目录是否允许自动安装（排除开发目录、检查可写）。
@@ -3483,13 +3607,14 @@ fn update_install_dir() -> Result<PathBuf, String> {
 }
 
 fn update_sync_ui(ui: &AppWindow, st: &UpdateUiState) {
-    let (status, button, tone, progress, busy, can_install, notes): (
+    let (status, button, tone, progress, busy, can_install, notes, detail): (
         String,
         &str,
         &str,
         i32,
         bool,
         bool,
+        String,
         String,
     ) = match st.phase {
         UP_CHECKING => (
@@ -3500,6 +3625,7 @@ fn update_sync_ui(ui: &AppWindow, st: &UpdateUiState) {
             true,
             false,
             String::new(),
+            String::new(),
         ),
         UP_UPTODATE => (
             format!("已是最新版本 v{}", update::CURRENT_VERSION),
@@ -3509,6 +3635,7 @@ fn update_sync_ui(ui: &AppWindow, st: &UpdateUiState) {
             false,
             false,
             String::new(),
+            st.source_line.clone(),
         ),
         UP_AVAILABLE => {
             let ver = st
@@ -3530,6 +3657,7 @@ fn update_sync_ui(ui: &AppWindow, st: &UpdateUiState) {
                     false,
                     true,
                     notes,
+                    st.source_line.clone(),
                 )
             } else {
                 (
@@ -3540,6 +3668,7 @@ fn update_sync_ui(ui: &AppWindow, st: &UpdateUiState) {
                     false,
                     false,
                     notes,
+                    st.source_line.clone(),
                 )
             }
         }
@@ -3557,6 +3686,7 @@ fn update_sync_ui(ui: &AppWindow, st: &UpdateUiState) {
                 true,
                 false,
                 String::new(),
+                st.source_line.clone(),
             )
         }
         UP_VERIFYING => (
@@ -3567,6 +3697,7 @@ fn update_sync_ui(ui: &AppWindow, st: &UpdateUiState) {
             true,
             false,
             String::new(),
+            st.source_line.clone(),
         ),
         UP_INSTALLING => (
             "正在安装并重启，请稍候…".into(),
@@ -3576,8 +3707,18 @@ fn update_sync_ui(ui: &AppWindow, st: &UpdateUiState) {
             true,
             false,
             String::new(),
+            st.source_line.clone(),
         ),
-        UP_ERROR => (st.error.clone(), "重试", "err", -1, false, false, String::new()),
+        UP_ERROR => (
+            st.error.clone(),
+            "重试",
+            "err",
+            -1,
+            false,
+            false,
+            String::new(),
+            String::new(),
+        ),
         _ => (
             "尚未检查更新".into(),
             "检查更新",
@@ -3585,6 +3726,7 @@ fn update_sync_ui(ui: &AppWindow, st: &UpdateUiState) {
             -1,
             false,
             false,
+            String::new(),
             String::new(),
         ),
     };
@@ -3595,6 +3737,7 @@ fn update_sync_ui(ui: &AppWindow, st: &UpdateUiState) {
     ui.set_update_busy(busy);
     ui.set_update_can_install(can_install);
     ui.set_update_notes(notes.into());
+    ui.set_update_source_line(detail.into());
 }
 
 fn update_post(
@@ -3604,70 +3747,133 @@ fn update_post(
     f: impl FnOnce(&mut UpdateUiState) + Send + 'static,
 ) {
     let _ = slint::invoke_from_event_loop(move || {
-        // 取 UI 线程上的当前设置窗口：更新途中关掉设置窗再打开，进度仍能继续显示；
-        // 窗口没开时只更新状态，等重新打开时由 build_settings_window 恢复显示。
-        let Some(u) = ui_w.current().and_then(|w| w.upgrade()) else {
-            return;
-        };
+        // 先更新共享状态（窗口没开也要生效，自动检查与托盘入口依赖它），
+        // 再同步托盘菜单；当前有设置窗口时同步到界面，没开则等下次打开时刷新。
         let mut st = state.lock().unwrap();
         if st.generation != token {
             return;
         }
         f(&mut st);
-        update_sync_ui(&u, &st);
+        sync_update_menu(&st);
+        if let Some(u) = ui_w.current().and_then(|w| w.upgrade()) {
+            update_sync_ui(&u, &st);
+        }
+    });
+}
+
+/// 开始一次检查的状态准备。`auto = true` 只会在尚未检查过时静默启动；
+/// 手动检查可从前一次结果/错误重新开始，正在检查/下载/安装中则忽略。
+fn update_begin(
+    state: &Arc<Mutex<UpdateUiState>>,
+    auto: bool,
+    ui: Option<&AppWindow>,
+) -> Option<u64> {
+    let mut st = state.lock().unwrap();
+    if auto {
+        if st.phase != UP_IDLE {
+            return None;
+        }
+    } else if matches!(st.phase, UP_CHECKING | UP_DOWNLOADING | UP_VERIFYING | UP_INSTALLING) {
+        return None;
+    }
+    let old = std::mem::replace(&mut st.cancel, Arc::new(AtomicBool::new(false)));
+    old.store(true, Ordering::Relaxed);
+    st.generation = st.generation.wrapping_add(1);
+    st.phase = UP_CHECKING;
+    st.progress = -1;
+    st.can_install = false;
+    st.error.clear();
+    st.info = None;
+    st.source_line.clear();
+    sync_update_menu(&st);
+    if let Some(u) = ui {
+        update_sync_ui(u, &st);
+    }
+    Some(st.generation)
+}
+
+/// 执行检查并在 UI 线程落状态；`auto = true` 失败时静默恢复未检查状态，只写日志。
+fn update_run_check(state: Arc<Mutex<UpdateUiState>>, token: u64, auto: bool, ui_w: UiHandle) {
+    let mirror_first = config::load().mirror_first();
+    let res = update::check_updates(None, mirror_first);
+    match &res {
+        Ok(i) => config::log_line(&format!(
+            "update: {}check ok latest={} has_update={} source={}",
+            if auto { "auto " } else { "" },
+            i.latest_version,
+            i.has_update,
+            i.source
+        )),
+        Err(e) => config::log_line(&format!(
+            "update: {}check failed: {e}",
+            if auto { "auto " } else { "" }
+        )),
+    }
+    let _ = slint::invoke_from_event_loop(move || {
+        let mut st = state.lock().unwrap();
+        if st.generation != token || st.phase != UP_CHECKING {
+            return;
+        }
+        match res {
+            Ok(info) => {
+                let line = update_source_line(&info.source);
+                if info.has_update {
+                    st.can_install = update_install_dir().is_ok();
+                    st.phase = UP_AVAILABLE;
+                } else {
+                    st.can_install = false;
+                    st.phase = UP_UPTODATE;
+                }
+                st.source_line = line;
+                st.info = Some(info);
+            }
+            Err(e) => {
+                if auto {
+                    // 静默失败：不弹窗、不变红、不更改状态栏
+                    st.phase = UP_IDLE;
+                    st.progress = -1;
+                    st.can_install = false;
+                    st.error.clear();
+                    st.info = None;
+                    st.source_line.clear();
+                } else {
+                    st.phase = UP_ERROR;
+                    st.error = e;
+                    st.can_install = false;
+                    st.source_line.clear();
+                }
+            }
+        }
+        sync_update_menu(&st);
+        if let Some(u) = ui_w.current().and_then(|w| w.upgrade()) {
+            update_sync_ui(&u, &st);
+        }
     });
 }
 
 fn update_start_check(ui: &AppWindow, state: &Arc<Mutex<UpdateUiState>>, ui_handle: UiHandle) {
-    let token = {
-        let mut st = state.lock().unwrap();
-        let old = std::mem::replace(&mut st.cancel, Arc::new(AtomicBool::new(false)));
-        old.store(true, Ordering::Relaxed);
-        st.generation = st.generation.wrapping_add(1);
-        st.phase = UP_CHECKING;
-        st.progress = -1;
-        st.can_install = false;
-        st.error.clear();
-        st.info = None;
-        update_sync_ui(ui, &st);
-        st.generation
+    let Some(token) = update_begin(state, false, Some(ui)) else {
+        return;
     };
-    let ui_w = ui_handle;
     let state_c = state.clone();
     let _ = std::thread::Builder::new()
         .name("update-check".into())
         .stack_size(512 * 1024)
+        .spawn(move || update_run_check(state_c, token, false, ui_handle));
+}
+
+/// 启动时自动检查：延迟约 8 秒后静默检查一次（由调用方按配置决定是否启用），
+/// 只用一次性线程，不新增常驻线程，也不拖慢启动。
+fn update_schedule_auto_check(state: Arc<Mutex<UpdateUiState>>, ui_handle: UiHandle) {
+    let _ = std::thread::Builder::new()
+        .name("update-auto".into())
+        .stack_size(512 * 1024)
         .spawn(move || {
-            let res = update::check_updates(None);
-            match &res {
-                Ok(i) => config::log_line(&format!(
-                    "update: check ok latest={} has_update={}",
-                    i.latest_version, i.has_update
-                )),
-                Err(e) => config::log_line(&format!("update: check failed: {e}")),
-            }
-            update_post(ui_w, state_c, token, move |st| {
-                if st.phase != UP_CHECKING {
-                    return;
-                }
-                match res {
-                    Ok(info) => {
-                        if info.has_update {
-                            st.can_install = update_install_dir().is_ok();
-                            st.phase = UP_AVAILABLE;
-                        } else {
-                            st.can_install = false;
-                            st.phase = UP_UPTODATE;
-                        }
-                        st.info = Some(info);
-                    }
-                    Err(e) => {
-                        st.phase = UP_ERROR;
-                        st.error = e;
-                        st.can_install = false;
-                    }
-                }
-            });
+            std::thread::sleep(Duration::from_secs(8));
+            let Some(token) = update_begin(&state, true, None) else {
+                return;
+            };
+            update_run_check(state, token, true, ui_handle);
         });
 }
 
@@ -3699,6 +3905,7 @@ fn update_start_install(
         st.progress = 0;
         st.can_install = false;
         update_sync_ui(ui, &st);
+        sync_update_menu(&st);
         (st.generation, info, dir, cancel)
     };
 
@@ -3756,7 +3963,8 @@ fn update_start_install(
                     update_sync_ui(&u, &st);
                 });
             };
-            if let Err(e) = update::download_zip(&info, &zip, &cancel, &mut cb) {
+            let mirror_first = config::load().mirror_first();
+            if let Err(e) = update::download_zip(&info, &zip, &cancel, &mut cb, mirror_first) {
                 let _ = std::fs::remove_file(&zip);
                 fail(ui_w, state_c, format!("下载失败：{e}"));
                 return;
@@ -3878,7 +4086,9 @@ fn menu_toggle(st: &Rc<MenuState>, menu: &TrayMenu) {
     let hwnd = windows::Win32::Foundation::HWND(raw as *mut core::ffi::c_void);
     let scale = menu.window().scale_factor();
     let w = (MENU_W * scale).round() as i32;
-    let h = (MENU_H * scale).round() as i32;
+    // 有「发现新版本」入口时菜单多一行（与 ui/app.slint 里 TrayMenu 的 height 条件一致）
+    let logical_h = if menu.get_has_update() { MENU_H + 34.0 } else { MENU_H };
+    let h = (logical_h * scale).round() as i32;
     // 窗口此时是隐藏的，先摆位再显示，避免出现在默认位置再跳一下
     tray_menu::place_near_cursor(hwnd, w, h);
     menu.set_shown(false);

@@ -32,6 +32,10 @@ pub struct AppConfig {
     pub sync_lock_screen: bool,
     /// 唤起分屏选择层的全局热键，形如 "Ctrl+Alt+Space"。空串 = 不注册
     pub hotkey: String,
+    /// 更新来源偏好："mirror"（加速镜像优先，默认）/ "official"（GitHub 直连优先）
+    pub update_source: String,
+    /// 启动时自动检查更新（只检查并提示，不自动下载或安装；默认关闭）
+    pub auto_check_update: bool,
     /// 上一次成功应用的图片路径，用于重启后续播/避免随机重复
     pub last_file: String,
 }
@@ -48,7 +52,25 @@ impl Default for AppConfig {
             autostart: false,
             sync_lock_screen: true,
             hotkey: "Ctrl+Alt+Space".into(),
+            update_source: "mirror".into(),
+            auto_check_update: false,
             last_file: String::new(),
+        }
+    }
+}
+
+impl AppConfig {
+    /// 更新检查/下载是否优先走加速镜像（"official" 以外的值一律按默认镜像优先处理）。
+    pub fn mirror_first(&self) -> bool {
+        self.update_source != "official"
+    }
+
+    /// 规范化更新来源字段，避免手改配置写出未知值。
+    pub fn normalized_update_source(&self) -> &'static str {
+        if self.update_source == "official" {
+            "official"
+        } else {
+            "mirror"
         }
     }
 }

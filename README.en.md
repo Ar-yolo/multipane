@@ -1,7 +1,7 @@
 # Multipane
 
 > A lightweight multi-monitor utility for Windows: keep the same wallpaper on every display, and snap any window to any monitor's full screen or half in one click.
-> Rust + Slint, single exe, no runtime dependencies, no network, no telemetry.
+> Rust + Slint, single exe, no runtime dependencies, offline by default, no telemetry.
 
 [中文](README.md) · [Changelog](CHANGELOG.md)
 
@@ -17,7 +17,7 @@ Multipane does two things, and tries to do them well:
 ## Highlights
 
 - **Lightweight & low footprint** — pure Win32 + Slint software renderer; no Electron/WebView/.NET/VC++ runtime. About **6 MB private memory** in the tray, ~**12 MB** with the settings window open, dropping back to around 5 MB when closed, ~0% idle CPU. Both the settings window and the picker release their native window and render surface when closed instead of keeping ~4 MB resident.
-- **Simple by design** — a sidebar + card layout with five pages (Overview / Wallpaper / Snap / General / About), no account, no cloud, no plugins, no background updater, no telemetry; the only network call is the manual update check you trigger from About or the tray menu. Turn off `Enable wallpaper` and it becomes a pure window-snapping tool.
+- **Simple by design** — a sidebar + card layout with five pages (Overview / Wallpaper / Snap / General / About), no account, no cloud, no plugins, no persistent updater service, no telemetry; by default it makes no network requests — only the manual update check you trigger from About or the tray menu, or the opt-in "check for updates on startup" switch (off by default; one silent check per launch that only notifies and never auto-downloads or installs). Turn off `Enable wallpaper` and it becomes a pure window-snapping tool.
 - **Ready out of the box** — one portable exe, tray icon, optional autostart, single instance, customizable global hotkey; closing the settings window hides it to the tray and releases the window memory.
 - **Native behavior** — Per-Monitor V2 DPI awareness, seamless edge-to-edge snapping on mixed-DPI setups, self-drawn dark tray menu and picker.
 
@@ -38,7 +38,8 @@ Multipane does two things, and tries to do them well:
 | On-demand elevation | Elevated target windows trigger one UAC prompt; a helper copy places, closes or kills the window while the main process stays non-elevated |
 | Custom hotkey | Type a combo or click Record in Settings to capture a keyboard combo, middle button or side button (X1/X2) automatically; applied immediately. Keyboard keys and the middle button need a modifier, side buttons can be pressed alone; triggering is paused and keys are swallowed only while recording, and hooks are removed as soon as it ends; conflict detection suggests a free combo and keeps the old hotkey working |
 | Tray, autostart, persistence | Double-click the tray icon to open settings (single click does nothing); the settings window opens centered on the monitor under the cursor; the right-click menu is self-drawn; HKCU `Run` autostart with `--silent`, atomic `%AppData%\Multipane\config.json`; the settings/about window is destroyed on close to release memory (unsaved edits are discarded) |
-| Manual update check | "Check for updates" in About and the tray menu: cross-checks `latest.json` against the GitHub Releases API, verifies the zip's SHA-256, downloads it, replaces the install folder and restarts; no background polling |
+| Update channel & verification | In About, choose "Mirrors first" (default: `gh-proxy.com` / `gh-proxy.org`, falling back to GitHub) or "GitHub direct". Manifests and installers try each route in order and fail over automatically. Manifests require a valid Ed25519 signature (public key built into the exe, private key kept offline; releases are signed with `tools/sign-manifest.py`) and are cross-checked against the GitHub Releases API; zip downloads must match SHA-256 |
+| Update check & install | "Check for updates" in About or the tray menu shows the result and the route actually used (e.g. "checked via mirror gh-proxy.com · 09:52"); a new version becomes "Update now" and adds an entry at the top of the tray menu, then downloads, verifies, replaces the install folder and restarts. The opt-in "check on startup" switch (off by default) runs one silent check about 8 seconds after launch, only notifies, never downloads or installs, and logs failures without dialogs |
 
 | Picker (hover reveals zones) | Pagination |
 |---|---|
@@ -46,7 +47,7 @@ Multipane does two things, and tries to do them well:
 
 ## Install
 
-1. Download `Multipane-v1.3.5-win-x64.zip` from [Releases](https://github.com/Ar-yolo/multipane/releases).
+1. Download `Multipane-v1.3.6-win-x64.zip` from [Releases](https://github.com/Ar-yolo/multipane/releases).
 2. Extract anywhere and run `multipane.exe` (portable, no installer).
 3. The binary is not code-signed; if SmartScreen appears, choose **More info → Run anyway**.
 

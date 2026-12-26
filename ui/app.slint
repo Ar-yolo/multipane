@@ -849,6 +849,37 @@ component AboutTag inherits Rectangle {
 }
 
 
+// 更新来源的分段选择项（配色沿用深色胶囊：选中浅蓝字 + 深蓝底）
+component UpdateSeg inherits Rectangle {
+    in property <string> text;
+    in property <bool> active: false;
+    callback clicked();
+
+    height: 26px;
+    border-radius: 6px;
+    background: root.active ? #1e2540 : transparent;
+    border-color: root.active ? #2c3d86 : transparent;
+    border-width: 1px;
+
+    Text {
+        x: 0;
+        y: 0;
+        width: 100%;
+        height: 100%;
+        text: root.text;
+        font-size: 11px;
+        font-weight: root.active ? 600 : 500;
+        color: root.active ? #A3B8FF : #8b93a1;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    TouchArea {
+        mouse-cursor: pointer;
+        clicked => { root.clicked(); }
+    }
+}
+
 component MonitorItem inherits Rectangle {
     in property <MonitorRow> m;
 
@@ -965,6 +996,8 @@ export component AppWindow inherits Window {
     in-out property <[WallpaperItem]> items;
     // ---- 手动更新（关于页） ----
     in property <string> update-status: "尚未检查更新";
+    // 上次成功检查的来源与时间，如「通过加速镜像 gh-proxy.com 检查 · 09:52」
+    in property <string> update-source-line: "";
     in property <string> update-notes: "";
     in property <string> update-button: "检查更新";
     // muted / ok / accent / err
@@ -972,6 +1005,10 @@ export component AppWindow inherits Window {
     in property <int> update-progress: -1;
     in property <bool> update-busy: false;
     in property <bool> update-can-install: false;
+    // 更新来源偏好："mirror"（加速镜像优先）/ "official"（GitHub 直连优先）
+    in-out property <string> update-source: "mirror";
+    // 启动时自动检查更新（只检查提示，不自动下载安装）
+    in-out property <bool> auto-check-update: false;
 
     // 自适应网格：内容区宽 = 窗口宽 - 侧栏 208 - 内容左右 48 - 卡片内边距 38，
     // 每格目标 132px，窗口拉宽自动增列（1180 宽时为 6 列）。
@@ -987,7 +1024,7 @@ export component AppWindow inherits Window {
 
     // 状态栏右侧提示（按页切换）；左侧始终是热键错误或运行状态
     private property <string> status-tip: root.current-page == 0
-        ? "Multipane v1.3.5"
+        ? "Multipane v1.3.6"
         : (root.current-page == 1
             ? "修改后点右上角「保存设置」生效"
             : (root.current-page == 2
@@ -1011,6 +1048,8 @@ export component AppWindow inherits Window {
     callback open-url(string);
     callback check-update();
     callback install-update();
+    callback update-source-picked(string);
+    callback auto-check-toggled(bool);
     callback request-thumb(index: int);
     callback activate(index: int);
 
@@ -2289,22 +2328,24 @@ export component AppWindow inherits Window {
 
                         HorizontalLayout {
                             alignment: center;
+                            spacing: 12px;
 
+                            // 左卡：品牌、版本、许可与 Slint 致谢（沿用原关于卡配色）
                             Rectangle {
-                                width: 560px;
-                                height: 480px;
+                                width: 296px;
+                                height: 440px;
                                 background: #202329;
                                 border-color: #2c3037;
                                 border-width: 1px;
                                 border-radius: 12px;
 
-                            VerticalLayout {
-                                padding-top: 30px;
-                                padding-bottom: 26px;
-                                padding-left: 34px;
-                                padding-right: 34px;
-                                spacing: 0px;
-                                alignment: center;
+                                VerticalLayout {
+                                    padding-top: 28px;
+                                    padding-bottom: 24px;
+                                    padding-left: 16px;
+                                    padding-right: 16px;
+                                    spacing: 0px;
+                                    alignment: center;
 
                                     HorizontalLayout {
                                         alignment: center;
@@ -2317,32 +2358,29 @@ export component AppWindow inherits Window {
                                             Rectangle { x: 39px; y: 17px; width: 16px; height: 38px; border-radius: 4px; background: #ffffff; opacity: 0.55; }
                                         }
                                     }
-                                    Rectangle { height: 12px; }
+                                    Rectangle { height: 10px; }
                                     HorizontalLayout {
                                         alignment: center;
                                         spacing: 8px;
-                                        Text { text: "Multipane"; font-size: 22px; font-weight: 700; color: #eef1f4; }
-                                        Text { text: "多格"; font-size: 19px; font-weight: 500; color: #b6bdc8; vertical-alignment: center; }
+                                        Text { text: "Multipane"; font-size: 20px; font-weight: 700; color: #eef1f4; }
+                                        Text { text: "多格"; font-size: 17px; font-weight: 500; color: #b6bdc8; vertical-alignment: center; }
                                     }
                                     Rectangle { height: 3px; }
                                     Text {
-                                        text: "版本 v1.3.5";
+                                        text: "版本 v1.3.6";
                                         font-size: 12px;
                                         color: #8b93a1;
                                         horizontal-alignment: center;
                                     }
-                                    Rectangle { height: 12px; }
+                                    Rectangle { height: 10px; }
                                     Text {
-                                        text: root.update-notes != ""
-                                            ? root.update-notes
-                                            : "轻量的多屏管理与壁纸同步工具。\n多屏同图轮播 + 任意窗口一键分屏，单文件 exe，不联网、无遥测。";
-                                        font-size: 13px;
-                                        color: root.update-notes != "" ? #A3B8FF : #b6bdc8;
+                                        text: "轻量的多屏管理与壁纸同步工具。\n多屏同图轮播 + 任意窗口一键分屏，单文件 exe。";
+                                        font-size: 12.5px;
+                                        color: #b6bdc8;
                                         horizontal-alignment: center;
                                         vertical-alignment: center;
                                         wrap: word-wrap;
-                                        height: 38px;
-                                        overflow: elide;
+                                        height: 54px;
                                     }
                                     Rectangle { height: 12px; }
                                     HorizontalLayout {
@@ -2355,10 +2393,10 @@ export component AppWindow inherits Window {
                                     HorizontalLayout {
                                         alignment: center;
                                         spacing: 8px;
-                                        AboutTag { text: "Windows 10 / 11 x64"; width: 140px; }
-                                        AboutTag { text: "单文件 · 常驻约 6 MB"; width: 148px; }
+                                        AboutTag { text: "Windows 10 / 11 x64"; width: 132px; }
+                                        AboutTag { text: "单文件 · 常驻约 6 MB"; width: 124px; }
                                     }
-                                    Rectangle { height: 18px; }
+                                    Rectangle { height: 14px; }
                                     Rectangle {
                                         width: 100%;
                                         height: 46px;
@@ -2367,9 +2405,11 @@ export component AppWindow inherits Window {
                                         border-color: #2c3138;
                                         border-width: 1px;
                                         HorizontalLayout {
+                                            padding-left: 8px;
+                                            padding-right: 8px;
                                             alignment: center;
                                             cross-axis-alignment: center;
-                                            spacing: 10px;
+                                            spacing: 8px;
                                             Rectangle {
                                                 width: 22px;
                                                 height: 22px;
@@ -2385,26 +2425,173 @@ export component AppWindow inherits Window {
                                                 }
                                             }
                                             Text {
-                                                text: "界面使用 Slint 绘制 · 按 GPL-3.0 许可使用";
-                                                font-size: 12px;
+                                                text: "界面由 Slint 绘制 · 按 GPL-3.0 许可使用";
+                                                font-size: 11px;
                                                 color: #9aa3b0;
                                                 vertical-alignment: center;
+                                                horizontal-stretch: 1;
+                                                wrap: word-wrap;
+                                                overflow: elide;
                                             }
                                         }
                                     }
-                                    Rectangle { height: 8px; }
-                                    // 手动更新状态与进度（下载时才填充进度条）
-                                    Text {
-                                        text: root.update-status;
-                                        color: root.update-tone == "ok" ? #34d399 : (root.update-tone == "accent" ? #A3B8FF : (root.update-tone == "err" ? #fca5a5 : #8b93a1));
-                                        font-size: 12px;
-                                        horizontal-alignment: center;
-                                        vertical-alignment: center;
-                                        width: 100%;
-                                        height: 16px;
-                                        overflow: elide;
+                                }
+                            }
+
+                            // 右卡：更新来源、启动时自动检查开关、状态与操作
+                            Rectangle {
+                                width: 424px;
+                                height: 440px;
+                                background: #202329;
+                                border-color: #2c3037;
+                                border-width: 1px;
+                                border-radius: 12px;
+
+                                VerticalLayout {
+                                    padding-top: 26px;
+                                    padding-bottom: 24px;
+                                    padding-left: 20px;
+                                    padding-right: 20px;
+                                    spacing: 0px;
+                                    alignment: center;
+
+                                    CardTitle {
+                                        text: "更新";
+                                        icon: "M20 12 C20 16.4 16.4 20 12 20 C7.6 20 4 16.4 4 12 C4 7.6 7.6 4 12 4 C14.8 4 17.3 5.3 19 7.4 M20 3.5 L20 8 L15.5 8";
+                                    }
+                                    Rectangle { height: 14px; }
+
+                                    // 更新来源：镜像优先 / 官方直连优先
+                                    HorizontalLayout {
+                                        spacing: 10px;
+                                        cross-axis-alignment: center;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            spacing: 2px;
+                                            Text {
+                                                text: "更新来源";
+                                                font-size: 13px;
+                                                font-weight: 500;
+                                                color: #dfe5ec;
+                                            }
+                                            Text {
+                                                text: "镜像失败自动回退官方，安装包仍校验 SHA-256";
+                                                font-size: 11.5px;
+                                                color: #8b93a1;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                        Rectangle {
+                                            height: 30px;
+                                            border-radius: 8px;
+                                            background: #1a1d22;
+                                            border-color: #2c3037;
+                                            border-width: 1px;
+                                            HorizontalLayout {
+                                                padding: 2px;
+                                                spacing: 2px;
+                                                UpdateSeg {
+                                                    text: "加速镜像优先";
+                                                    width: 84px;
+                                                    active: root.update-source != "official";
+                                                    clicked => {
+                                                        root.update-source = "mirror";
+                                                        root.update-source-picked("mirror");
+                                                    }
+                                                }
+                                                UpdateSeg {
+                                                    text: "GitHub 直连优先";
+                                                    width: 104px;
+                                                    active: root.update-source == "official";
+                                                    clicked => {
+                                                        root.update-source = "official";
+                                                        root.update-source-picked("official");
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Rectangle { height: 14px; }
+                                    Rectangle { height: 1px; background: #2a2f36; }
+                                    Rectangle { height: 12px; }
+
+                                    // 启动时自动检查更新
+                                    HorizontalLayout {
+                                        spacing: 12px;
+                                        cross-axis-alignment: center;
+                                        VerticalLayout {
+                                            horizontal-stretch: 1;
+                                            min-width: 0px;
+                                            spacing: 2px;
+                                            Text {
+                                                text: "启动时自动检查更新";
+                                                font-size: 13px;
+                                                font-weight: 500;
+                                                color: #dfe5ec;
+                                            }
+                                            Text {
+                                                text: "每次启动静默检查一次；发现新版本只提示，不自动下载或安装";
+                                                font-size: 11.5px;
+                                                color: #8b93a1;
+                                                wrap: word-wrap;
+                                            }
+                                        }
+                                        Switch {
+                                            checked: root.auto-check-update;
+                                            toggled(v) => {
+                                                root.auto-check-update = v;
+                                                root.auto-check-toggled(v);
+                                            }
+                                        }
+                                    }
+                                    Rectangle { height: 12px; }
+                                    Rectangle { height: 1px; background: #2a2f36; }
+                                    Rectangle { height: 12px; }
+
+                                    // 更新状态与来源时间
+                                    HorizontalLayout {
+                                        spacing: 7px;
+                                        cross-axis-alignment: center;
+                                        Rectangle {
+                                            width: 7px;
+                                            height: 7px;
+                                            border-radius: 3.5px;
+                                            background: root.update-tone == "ok" ? #34d399 : (root.update-tone == "accent" ? #A3B8FF : (root.update-tone == "err" ? #fca5a5 : #8b93a1));
+                                        }
+                                        Text {
+                                            text: root.update-status;
+                                            color: root.update-tone == "ok" ? #34d399 : (root.update-tone == "accent" ? #A3B8FF : (root.update-tone == "err" ? #fca5a5 : #8b93a1));
+                                            font-size: 13px;
+                                            font-weight: 600;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 1;
+                                            overflow: elide;
+                                        }
                                     }
                                     Rectangle { height: 4px; }
+                                    Text {
+                                        text: root.update-source-line;
+                                        color: #8b93a1;
+                                        font-size: 11.5px;
+                                        horizontal-alignment: left;
+                                        vertical-alignment: center;
+                                        width: 100%;
+                                        height: root.update-source-line != "" ? 16px : 0px;
+                                        overflow: elide;
+                                    }
+                                    Text {
+                                        text: root.update-notes;
+                                        color: #A3B8FF;
+                                        font-size: 11.5px;
+                                        horizontal-alignment: left;
+                                        wrap: word-wrap;
+                                        width: 100%;
+                                        height: root.update-notes != "" ? 34px : 0px;
+                                        overflow: elide;
+                                    }
+                                    Rectangle { height: 6px; }
+                                    // 下载进度条（下载/校验时才填充）
                                     Rectangle {
                                         width: 100%;
                                         height: 4px;
@@ -2417,9 +2604,9 @@ export component AppWindow inherits Window {
                                             background: #3F5FE1;
                                         }
                                     }
-                                    Rectangle { height: 8px; }
+                                    Rectangle { height: 12px; }
                                     HorizontalLayout {
-                                        alignment: center;
+                                        alignment: start;
                                         spacing: 8px;
                                         Btn {
                                             text: "项目主页";
@@ -2436,7 +2623,7 @@ export component AppWindow inherits Window {
                                         Btn {
                                             text: root.update-button;
                                             ghost: true;
-                                            width: 88px;
+                                            width: 96px;
                                             enabled: !root.update-busy;
                                             clicked => {
                                                 if root.update-can-install {
@@ -2655,8 +2842,9 @@ export component TrayMenu inherits Window {
     no-frame: true;
     always-on-top: true;
     width: 190px;
-    // 7 行 + 1 条分隔线 + 内边距。改行数时这里和 main.rs 的 MENU_H 要一起改
-    height: 251px;
+    // 7 行 + 1 条分隔线 + 内边距；有「发现新版本」入口时多一行（+34）。
+    // 改行数时这里、TrayMenu 的 height 条件和 main.rs 的 MENU_H / +34 要一起改
+    height: root.has-update ? 285px : 251px;
     background: #1a1e26;
     default-font-family: "Microsoft YaHei";
 
@@ -2666,6 +2854,9 @@ export component TrayMenu inherits Window {
     in property <string> pause-label: "暂停轮播";
     // 壁纸功能关闭时，「下一张壁纸」「暂停轮播」置灰不可点
     in property <bool> wallpaper-enabled: true;
+    // 检查发现新版本时顶部多一行入口（只提示，不自动下载安装）
+    in property <bool> has-update: false;
+    in property <string> update-label: "";
 
     callback open-ui();
     callback open-manager();
@@ -2673,6 +2864,7 @@ export component TrayMenu inherits Window {
     callback toggle-pause();
     callback show-about();
     callback check-update();
+    callback open-update();
     callback quit-app();
     callback dismiss();
 
@@ -2695,6 +2887,10 @@ export component TrayMenu inherits Window {
                 padding: 6px;
                 spacing: 2px;
 
+                if root.has-update : MenuRow {
+                    label: root.update-label;
+                    activated => { root.open-update(); }
+                }
                 MenuRow {
                     label: "打开设置";
                     activated => { root.open-ui(); }
