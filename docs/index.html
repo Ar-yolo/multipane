@@ -1,0 +1,521 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Multipane（多格）— 多屏壁纸同步轮播 · 窗口一键摆到对应位置</title>
+  <meta name="description" content="Windows 自带幻灯片壁纸无法多屏同步，摆窗口又得拖来拖去。Multipane（多格）逐台显示器写入同一张壁纸并定时轮播、同步锁屏；用快捷键唤起选择层，选窗口、点区域，一键摆到对应屏幕的全屏或半屏，无需拖动，还能顺手关闭窗口或结束进程。只做最常用的半屏分屏。单文件 exe，常驻约 6 MB，默认不联网。">
+  <meta name="theme-color" content="#101216">
+  <link rel="canonical" href="https://ar-yolo.github.io/multipane/">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:url" content="https://ar-yolo.github.io/multipane/">
+  <meta property="og:title" content="Multipane（多格）— 多屏壁纸同步轮播 · 窗口一键摆到对应位置">
+  <meta property="og:description" content="多屏同图壁纸定时轮播 + 选窗口、点区域，一键摆到对应屏幕的全屏或半屏，无需拖动。单文件 exe，常驻约 6 MB，默认不联网。">
+  <meta property="og:image" content="https://ar-yolo.github.io/multipane/main-window.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2072%2072'%3E%3Cdefs%3E%3ClinearGradient%20id='g'%20x1='0'%20y1='0'%20x2='1'%20y2='1'%3E%3Cstop%20offset='0'%20stop-color='%236C89FF'/%3E%3Cstop%20offset='1'%20stop-color='%233F5FE1'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect%20width='72'%20height='72'%20rx='20'%20fill='url(%23g)'/%3E%3Crect%20x='17'%20y='17'%20width='16'%20height='38'%20rx='4'%20fill='%23fff'%20opacity='.95'/%3E%3Crect%20x='39'%20y='17'%20width='16'%20height='38'%20rx='4'%20fill='%23fff'%20opacity='.55'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="site.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+
+  <header class="site-header" id="top">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="Multipane 首页">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 72 72">
+            <defs>
+              <linearGradient id="g-logo-a" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0" stop-color="#6C89FF"/>
+                <stop offset="1" stop-color="#3F5FE1"/>
+              </linearGradient>
+            </defs>
+            <rect width="72" height="72" rx="20" fill="url(#g-logo-a)"/>
+            <rect x="17" y="17" width="16" height="38" rx="4" fill="#fff" opacity=".95"/>
+            <rect x="39" y="17" width="16" height="38" rx="4" fill="#fff" opacity=".55"/>
+          </svg>
+        </span>
+        <span class="brand-name">Multipane</span>
+        <span class="brand-sub">多格</span>
+      </a>
+
+      <button class="nav-toggle" id="navToggle" type="button" aria-label="打开导航菜单" aria-expanded="false" aria-controls="primaryNav">
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+          <path d="M4 7h16M4 12h16M4 17h16"/>
+        </svg>
+      </button>
+
+      <nav class="nav" id="primaryNav" aria-label="主导航">
+        <ul class="nav-list">
+          <li><a href="#features">功能</a></li>
+          <li><a href="#details">细节</a></li>
+          <li><a href="#gallery">界面</a></li>
+          <li><a href="#download">下载</a></li>
+          <li><a href="#faq">常见问题</a></li>
+          <li>
+            <a href="https://github.com/Ar-yolo/multipane" target="_blank" rel="noopener noreferrer">
+              GitHub<span class="nav-ext" aria-hidden="true">↗</span>
+            </a>
+          </li>
+        </ul>
+      </nav>
+
+      <a class="btn btn-primary btn-sm header-cta" href="https://github.com/Ar-yolo/multipane/releases/download/v1.3.6/Multipane-v1.3.6-win-x64.zip">
+        <span class="cta-long">下载 v1.3.6</span>
+        <span class="cta-short">下载</span>
+      </a>
+    </div>
+  </header>
+
+  <main id="main">
+
+    <!-- Hero -->
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="container">
+        <div class="hero-copy">
+          <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Windows 10 / 11 x64 · 免安装单文件 exe</p>
+          <h1 id="hero-title">多屏壁纸同步轮播，<br><span class="grad">窗口一键摆到对应位置。</span></h1>
+          <p class="lead">Windows 自带的幻灯片壁纸无法同步多屏，把窗口摆到另一块屏又得拖来拖去。Multipane 只解决这两件事：让每块屏显示同一张壁纸并定时轮播；用快捷键唤起选择层，选窗口、点区域，一键摆到对应屏幕的全屏或半屏，无需拖动。</p>
+          <div class="hero-actions">
+            <a class="btn btn-primary btn-lg" href="https://github.com/Ar-yolo/multipane/releases/download/v1.3.6/Multipane-v1.3.6-win-x64.zip">
+              下载 v1.3.6 · Windows x64<span class="btn-meta">7.3 MB · zip</span>
+            </a>
+            <a class="btn btn-ghost btn-lg" href="https://github.com/Ar-yolo/multipane" target="_blank" rel="noopener noreferrer">查看 GitHub 源码</a>
+          </div>
+          <ul class="hero-stats" aria-label="产品特点一览">
+            <li><strong>~6 MB</strong><span>常驻内存</span></li>
+            <li><strong>单文件</strong><span>exe · 无运行时依赖</span></li>
+            <li><strong>≈ 0%</strong><span>空闲 CPU</span></li>
+            <li><strong>默认不联网</strong><span>无遥测 · 无后台服务</span></li>
+          </ul>
+        </div>
+
+        <div class="hero-visual">
+          <figure class="shot shot-main">
+            <img src="main-window.png" width="1493" height="1022" alt="Multipane 设置窗口概览页：左侧为导航栏，右侧为壁纸文件夹缩略图网格" fetchpriority="high" decoding="async">
+          </figure>
+          <figure class="shot shot-float">
+            <img src="picker-hover.png" width="1290" height="793" alt="窗口选择层：卡片悬停后在底部显示每块屏幕的分屏区域按钮" loading="lazy" decoding="async">
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- 两个痛点 -->
+    <section class="section" id="pain" aria-labelledby="pain-title">
+      <div class="container">
+        <header class="section-head">
+          <p class="kicker">解决的痛点</p>
+          <h2 id="pain-title">Windows 多屏的两件麻烦事</h2>
+          <p class="section-lead">每天都会碰到，系统却一直没给顺手解决。</p>
+        </header>
+
+        <div class="pain-grid">
+          <article class="pain-card">
+            <p class="pain-label"><span class="pain-tag">痛点 01</span>多屏壁纸</p>
+            <h3>自带幻灯片壁纸，无法同步多块屏</h3>
+            <p class="pain-desc">Windows 的幻灯片壁纸不能把同一张图同步到每块显示器：多屏要么不跟着换，要么各换各的。</p>
+            <div class="pain-fix">
+              <p class="fix-label">Multipane 的做法</p>
+              <p class="fix-text">逐台显示器写入同一张壁纸，多屏同图、定时轮播，还能同步锁屏。</p>
+            </div>
+          </article>
+
+          <article class="pain-card">
+            <p class="pain-label"><span class="pain-tag">痛点 02</span>窗口分屏</p>
+            <h3>摆窗口到另一块屏，只能拖来拖去</h3>
+            <p class="pain-desc">手动拖动很难精确贴边，系统快捷键要先移屏再吸附，步骤多；复杂的四分屏平时又用不上。</p>
+            <div class="pain-fix">
+              <p class="fix-label">Multipane 的做法</p>
+              <p class="fix-text">用快捷键唤起选择层，选窗口、点区域，<strong>一键摆到对应位置，无需拖动</strong>；只做最常用的全屏 + 半屏，还能顺手关闭窗口或结束进程。</p>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 两大核心功能 -->
+    <section class="section" id="features" aria-labelledby="features-title">
+      <div class="container">
+        <header class="section-head">
+          <p class="kicker">核心功能</p>
+          <h2 id="features-title">两个痛点，两件事</h2>
+          <p class="section-lead">没有账号、插件和后台服务，只把「多屏壁纸同步」和「窗口一键摆放」做到顺手。</p>
+        </header>
+
+        <article class="feature">
+          <div class="feature-copy">
+            <p class="feature-tag">多屏壁纸同步</p>
+            <h3>每块屏，同一张壁纸，到点一起换</h3>
+            <p>补上 Windows 自带幻灯片壁纸不能多屏同步的缺口：把同一张图逐一写入每台显示器，到点自动换下一张，也能同步锁屏。</p>
+            <ul class="checks">
+              <li>多屏同图，不会一块屏换了、另一块没换</li>
+              <li>间隔 1–1440 分钟，按文件名续播或随机</li>
+              <li>换壁纸时同步锁屏图片，普通权限即可</li>
+              <li>关闭「启用壁纸」就完全不碰壁纸，可当纯分屏工具</li>
+            </ul>
+          </div>
+          <div class="feature-shots">
+            <figure class="shot">
+              <img src="main-window.png" width="1493" height="1022" alt="设置窗口概览页，展示壁纸缩略图网格与侧栏开关" loading="lazy" decoding="async">
+              <figcaption class="shot-cap"><span>设置窗口 · 概览与壁纸缩略图</span><em>v1.3.x 界面</em></figcaption>
+            </figure>
+          </div>
+        </article>
+
+        <article class="feature feature--alt">
+          <div class="feature-copy">
+            <p class="feature-tag">窗口分屏摆放</p>
+            <h3>一键摆到对应位置，无需拖动</h3>
+            <p>用快捷键唤起选择层，运行中的窗口以缩略图卡片列出。选好屏幕和区域，点一下，窗口直接落位。默认热键开箱即用，也可以改成自己顺手的组合——推荐录成<strong>鼠标侧键</strong>，单手一按更高效。</p>
+            <p class="callout"><strong>只做半屏分屏</strong>：大多数屏幕比例下，半屏是最实用也最常见的用法，所以只提供全屏 + 两等分——横屏为左 / 右半屏，竖屏为上 / 下半屏，不做多余的复杂布局。</p>
+            <ul class="checks">
+              <li>悬停卡片浮出每块屏的区域按钮：全屏 + 两半</li>
+              <li>点卡片本体 = 主屏全屏；混合 DPI 多屏也精确贴边</li>
+              <li><strong>窗口和进程一起管</strong>：卡片 × 关闭窗口，电源按钮或右键结束进程（二次确认 + 系统进程保护）</li>
+              <li>超过 6 个窗口自动分页；热键可录成键盘组合、鼠标中键或侧键</li>
+            </ul>
+          </div>
+          <div class="feature-shots">
+            <figure class="shot">
+              <img src="picker-hover.png" width="1290" height="793" alt="窗口选择层：鼠标悬停在某个窗口卡片上，底部浮出每块屏幕的三个区域按钮" loading="lazy" decoding="async">
+              <figcaption class="shot-cap"><span>悬停卡片：每块屏幕一行三个区域按钮</span><em>窗口选择层</em></figcaption>
+            </figure>
+            <figure class="shot">
+              <img src="picker-page2.png" width="1290" height="465" alt="窗口选择层第二页：窗口超过 6 个时自动分页" loading="lazy" decoding="async">
+              <figcaption class="shot-cap"><span>窗口超过 6 个时自动分页</span><em>不丢窗口、不重置进度</em></figcaption>
+            </figure>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- 简单 · 小巧 · 占用低 · 性能好 -->
+    <section class="section" id="lightweight" aria-labelledby="light-title">
+      <div class="container">
+        <div class="light-panel">
+          <div class="light-copy">
+            <p class="kicker">简单 · 小巧 · 占用低 · 性能好</p>
+            <h2 id="light-title">只有两个功能，常驻约 6 MB</h2>
+            <ul class="light-points">
+              <li><strong>简单</strong>没有账号、登录、云同步、插件，也不做多余功能，只把两件事做到顺手。</li>
+              <li><strong>小巧</strong>单个 exe，零运行时依赖，不需要 WebView / Electron / .NET / VC++。</li>
+              <li><strong>占用低、性能好</strong>常驻约 6 MB，空闲 CPU ≈ 0%；关闭设置窗口即释放内存，后台不跑服务。</li>
+            </ul>
+            <p class="note">数据来自项目自测：常驻托盘私有内存约 6 MB（任务管理器「内存」一列约 4–5 MB），打开设置窗口约 12 MB；实际占用随系统环境与壁纸数量略有差异。</p>
+          </div>
+          <dl class="stats">
+            <div>
+              <dt>常驻托盘</dt>
+              <dd><span class="stat-num">~6<small>MB</small></span><span class="stat-desc">私有内存；打开设置约 12 MB，关闭即释放</span></dd>
+            </div>
+            <div>
+              <dt>空闲 CPU</dt>
+              <dd><span class="stat-num">≈0<small>%</small></span><span class="stat-desc">热键线程阻塞等待，空闲时不轮询、不重绘</span></dd>
+            </div>
+            <div>
+              <dt>运行时依赖</dt>
+              <dd><span class="stat-num">0</span><span class="stat-desc">单个 exe，不需要 WebView / Electron / .NET / VC++</span></dd>
+            </div>
+            <div>
+              <dt>后台服务</dt>
+              <dd><span class="stat-num">0</span><span class="stat-desc">无遥测、无常驻更新进程；默认不联网</span></dd>
+            </div>
+          </dl>
+        </div>
+      </div>
+    </section>
+
+    <!-- 更多特性 -->
+    <section class="section" id="details" aria-labelledby="details-title">
+      <div class="container">
+        <header class="section-head">
+          <p class="kicker">更多细节</p>
+          <h2 id="details-title">其余细节，也都考虑到了</h2>
+          <p class="section-lead">从热键录制到更新验签，每一项都围绕轻量与可控。</p>
+        </header>
+
+        <div class="cards">
+          <article class="card">
+            <span class="card-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M5 5h14l1 8v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-5z"/><path d="M4 13h4l2 3h4l2-3h4"/></svg>
+            </span>
+            <h3>托盘常驻与开机自启</h3>
+            <p>左键双击打开设置，右键菜单可切换下一张、暂停或恢复、检查更新。自启写入当前用户 Run 项，带 --silent 静默进托盘，无需管理员权限。</p>
+          </article>
+
+          <article class="card">
+            <span class="card-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><rect x="2.5" y="6" width="19" height="12" rx="2.5"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9.5 14h5"/></svg>
+            </span>
+            <h3>热键可录成鼠标侧键</h3>
+            <p>键盘组合、鼠标中键或侧键都能设，手动输入或点「录制」自动识别；推荐录成鼠标侧键，单手一按更高效。组合被占用时提示可用键并保留旧热键，录制结束立即卸载临时钩子。</p>
+          </article>
+
+          <article class="card">
+            <span class="card-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 4.4-2.9 7.9-7 10-4.1-2.1-7-5.6-7-10V6z"/><path d="m9 12 2.1 2.1L15.1 10"/></svg>
+            </span>
+            <h3>更新可验证</h3>
+            <p>更新清单强制 Ed25519 验签，安装包强制校验 SHA-256，并与 GitHub Releases 双源核对；加速镜像失败时自动回退 GitHub 官方线路。</p>
+          </article>
+
+          <article class="card">
+            <span class="card-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><rect x="3" y="4" width="12.5" height="9.5" rx="2"/><path d="M7 17.5h4.5M9.25 13.5v4"/><rect x="15.5" y="8.5" width="6" height="8" rx="1.5"/></svg>
+            </span>
+            <h3>原生多屏适配</h3>
+            <p>Per-Monitor V2 DPI 感知，跨不同缩放比例的多屏移动窗口后自动纠正坐标；自绘深色托盘菜单，图标随任务栏深浅主题切换。</p>
+          </article>
+
+          <article class="card">
+            <span class="card-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8 2 2-2 2 2 2-3 3-2-2-2 2"/></svg>
+            </span>
+            <h3>按需提权，主程序不升权</h3>
+            <p>遇到管理员权限的窗口，摆放、关闭或结束进程时才弹一次 UAC，由临时高权限副本代劳；主程序始终保持普通权限运行。</p>
+          </article>
+
+          <article class="card">
+            <span class="card-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24"><path d="M5 19c0-8 4.2-13 14-14-1 9.8-6 14-14 14z"/><path d="M5 19c2.2-5 5.4-8.2 9.5-10"/></svg>
+            </span>
+            <h3>简单克制</h3>
+            <p>无账号、无登录、无云同步、无插件、无常驻更新服务。默认不发起任何网络请求，也不收集任何数据，只有你主动检查更新时才联网。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- 下载与安装 -->
+    <section class="section" id="download" aria-labelledby="download-title">
+      <div class="container">
+        <header class="section-head">
+          <p class="kicker">下载与安装</p>
+          <h2 id="download-title">解压即用，三步开始</h2>
+          <p class="section-lead">免安装、免运行库：一个 exe，加一份使用说明。</p>
+        </header>
+
+        <ol class="steps">
+          <li>
+            <span class="step-num" aria-hidden="true">1</span>
+            <h3>下载压缩包</h3>
+            <p>下载 Multipane-v1.3.6-win-x64.zip（约 7.3 MB），适用于 Windows 10 / 11 x64。</p>
+          </li>
+          <li>
+            <span class="step-num" aria-hidden="true">2</span>
+            <h3>解压并运行</h3>
+            <p>解压到任意目录，双击 multipane.exe。首次启动默认暂停轮播，不会改动当前壁纸。</p>
+          </li>
+          <li>
+            <span class="step-num" aria-hidden="true">3</span>
+            <h3>处理系统提示</h3>
+            <p>程序未做代码签名，首次运行若出现 SmartScreen 提示，点「更多信息 → 仍要运行」即可。</p>
+          </li>
+        </ol>
+
+        <div class="download-actions">
+          <a class="btn btn-primary btn-lg" href="https://github.com/Ar-yolo/multipane/releases/download/v1.3.6/Multipane-v1.3.6-win-x64.zip">
+            下载 Multipane v1.3.6（Windows x64）
+          </a>
+          <a class="btn btn-ghost btn-lg" href="https://github.com/Ar-yolo/multipane/releases/latest" target="_blank" rel="noopener noreferrer">在 GitHub Releases 查看</a>
+        </div>
+
+        <div class="verify">
+          <div class="verify-head">
+            <h3>校验下载文件</h3>
+            <span class="badge">SHA-256</span>
+          </div>
+          <div class="hash-row">
+            <code id="sha256">e974197083ca8d4d5f4faa253b3a6faca5a8f98fa3e5ad92f3efb8f287b0be42</code>
+            <button class="btn btn-ghost btn-sm copy-btn" type="button" data-copy="#sha256">复制</button>
+          </div>
+          <p class="note">可在命令行运行 certutil -hashfile Multipane-v1.3.6-win-x64.zip SHA256 对照。解压后包含 multipane.exe、使用说明.txt 与 LICENSE。</p>
+          <ul class="verify-links">
+            <li><a href="https://github.com/Ar-yolo/multipane/blob/master/dist/%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.txt" target="_blank" rel="noopener noreferrer">使用说明</a></li>
+            <li><a href="https://github.com/Ar-yolo/multipane#命令行" target="_blank" rel="noopener noreferrer">命令行与配置</a></li>
+            <li><a href="https://github.com/Ar-yolo/multipane#从源码构建" target="_blank" rel="noopener noreferrer">从源码构建</a></li>
+            <li><a href="https://github.com/Ar-yolo/multipane/blob/master/CHANGELOG.md" target="_blank" rel="noopener noreferrer">更新日志</a></li>
+            <li><a href="https://github.com/Ar-yolo/multipane/blob/master/LICENSE" target="_blank" rel="noopener noreferrer">许可证</a></li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- 界面预览 -->
+    <section class="section" id="gallery" aria-labelledby="gallery-title">
+      <div class="container">
+        <header class="section-head">
+          <p class="kicker">界面预览</p>
+          <h2 id="gallery-title">界面一览</h2>
+          <p class="section-lead">点击任意图片查看大图，支持 Esc 关闭与左右方向键切换。</p>
+        </header>
+
+        <div class="gallery-grid">
+          <button class="gallery-card" type="button" data-gallery data-full="main-window.png" data-caption="设置窗口 · 概览与壁纸缩略图">
+            <span class="gallery-thumb">
+              <img src="main-window.png" width="1493" height="1022" alt="设置窗口概览页：左侧导航栏与壁纸缩略图网格" loading="lazy" decoding="async">
+            </span>
+            <span class="gallery-cap"><span>设置窗口 · 概览</span><em>点击放大</em></span>
+          </button>
+
+          <button class="gallery-card" type="button" data-gallery data-full="about.png" data-caption="关于页 · 版本、许可与更新（双卡布局）">
+            <span class="gallery-thumb">
+              <img src="about.png" width="1473" height="1002" alt="关于页：左侧品牌卡显示版本 v1.3.6 与许可，右侧更新卡提供更新来源、自动检查开关与检查更新按钮" loading="lazy" decoding="async">
+            </span>
+            <span class="gallery-cap"><span>关于页 · 版本与更新</span><em>点击放大</em></span>
+          </button>
+
+          <button class="gallery-card" type="button" data-gallery data-full="picker-hover.png" data-caption="窗口选择层 · 悬停卡片显示分屏区域按钮">
+            <span class="gallery-thumb">
+              <img src="picker-hover.png" width="1290" height="793" alt="窗口选择层：卡片悬停后浮出每块屏幕的全屏与半屏按钮" loading="lazy" decoding="async">
+            </span>
+            <span class="gallery-cap"><span>窗口选择层 · 悬停显示区域</span><em>点击放大</em></span>
+          </button>
+
+          <button class="gallery-card" type="button" data-gallery data-full="picker-page2.png" data-caption="窗口选择层 · 超过 6 个窗口自动分页">
+            <span class="gallery-thumb">
+              <img src="picker-page2.png" width="1290" height="465" alt="窗口选择层第二页，展示更多窗口卡片" loading="lazy" decoding="async">
+            </span>
+            <span class="gallery-cap"><span>窗口选择层 · 自动分页</span><em>点击放大</em></span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- 常见问题 -->
+    <section class="section faq" id="faq" aria-labelledby="faq-title">
+      <div class="container container--narrow">
+        <header class="section-head">
+          <p class="kicker">常见问题</p>
+          <h2 id="faq-title">你可能想先知道</h2>
+        </header>
+
+        <div class="faq-list">
+          <details>
+            <summary>它会擅自换掉我现在的壁纸吗？</summary>
+            <p>不会。首次启动默认暂停轮播，也不改动当前桌面壁纸；在设置里选好壁纸文件夹后，点「恢复轮播」才会开始轮换。取消勾选「启用壁纸」则彻底停用壁纸相关功能，轮播、缩略图点击与托盘「下一张」都会停用。</p>
+          </details>
+          <details>
+            <summary>为什么只做全屏和半屏，没有四分屏、三分屏？</summary>
+            <p>大多数屏幕比例下，半屏（左右或上下两等分）已经覆盖了最实用、最常见的分屏场景，四分屏、三分屏等复杂布局反而很少用到。Multipane 只保留全屏 + 左右 / 上下半屏，选窗口、点一下就能摆好，不用记布局规则。</p>
+          </details>
+          <details>
+            <summary>和 Wallpaper Engine 等动态壁纸工具会冲突吗？</summary>
+            <p>会互相覆盖，程序不会自动检测。使用动态壁纸工具时，在设置页取消勾选「启用壁纸」，Multipane 就只保留分屏管理，不会去碰当前壁纸。</p>
+          </details>
+          <details>
+            <summary>为什么第一次运行提示「Windows 已保护你的电脑」？</summary>
+            <p>程序未做代码签名，Windows SmartScreen 可能拦截首次运行。点「更多信息 → 仍要运行」即可；也可以先用页面上的 SHA-256 校验压缩包。</p>
+          </details>
+          <details>
+            <summary>需要管理员权限吗？</summary>
+            <p>日常使用不需要，安装、开机自启、换壁纸和锁屏同步都能以普通权限完成。只有目标窗口本身以管理员身份运行时，摆放、关闭或结束进程才会弹一次 UAC，由临时的高权限副本代劳，主程序始终保持普通权限。</p>
+          </details>
+          <details>
+            <summary>哪些窗口不会出现在选择层里？</summary>
+            <p>只识别带标准标题栏的顶层窗口：无边框窗口和独占全屏游戏不会出现（游戏可先按 Alt+Enter 窗口化）；部分 UWP 应用摆放后可能被系统改回原位置。系统关键进程（explorer.exe、dwm.exe 等）的结束进程请求会被直接拒绝。</p>
+          </details>
+          <details>
+            <summary>支持哪些图片格式？</summary>
+            <p>壁纸支持 jpg / jpeg / png / bmp / gif；.webp 与 .heic 需要先转码再使用。</p>
+          </details>
+          <details>
+            <summary>会偷偷联网或收集数据吗？</summary>
+            <p>不会。默认不发起任何网络请求，也不含遥测。只有你手动点「检查更新」，或自行开启「启动时自动检查更新」（默认关闭，只提示不自动下载安装）时才会联网；更新清单强制 Ed25519 验签，安装包校验 SHA-256。</p>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-brand">
+          <a class="brand" href="#top" aria-label="Multipane 返回顶部">
+            <span class="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 72 72">
+                <defs>
+                  <linearGradient id="g-logo-b" x1="0" y1="0" x2="1" y2="1">
+                    <stop offset="0" stop-color="#6C89FF"/>
+                    <stop offset="1" stop-color="#3F5FE1"/>
+                  </linearGradient>
+                </defs>
+                <rect width="72" height="72" rx="20" fill="url(#g-logo-b)"/>
+                <rect x="17" y="17" width="16" height="38" rx="4" fill="#fff" opacity=".95"/>
+                <rect x="39" y="17" width="16" height="38" rx="4" fill="#fff" opacity=".55"/>
+              </svg>
+            </span>
+            <span class="brand-name">Multipane</span>
+            <span class="brand-sub">多格</span>
+          </a>
+          <p>解决 Windows 多屏的两件麻烦事：自带幻灯片壁纸无法多屏同步、摆窗口要拖来拖去。多屏同图轮播 + 一键摆到对应位置，无需拖动。单文件 exe，Windows 10 / 11 x64。</p>
+        </div>
+
+        <nav class="footer-col" aria-label="页脚产品导航">
+          <p class="footer-heading">页面</p>
+          <ul>
+            <li><a href="#features">核心功能</a></li>
+            <li><a href="#lightweight">轻量与低占用</a></li>
+            <li><a href="#gallery">界面预览</a></li>
+            <li><a href="#faq">常见问题</a></li>
+            <li><a href="#download">下载与安装</a></li>
+          </ul>
+        </nav>
+
+        <nav class="footer-col" aria-label="页脚项目导航">
+          <p class="footer-heading">项目</p>
+          <ul>
+            <li><a href="https://github.com/Ar-yolo/multipane" target="_blank" rel="noopener noreferrer">GitHub 仓库</a></li>
+            <li><a href="https://github.com/Ar-yolo/multipane/releases" target="_blank" rel="noopener noreferrer">Releases</a></li>
+            <li><a href="https://github.com/Ar-yolo/multipane/issues" target="_blank" rel="noopener noreferrer">问题反馈</a></li>
+            <li><a href="https://github.com/Ar-yolo/multipane/blob/master/CHANGELOG.md" target="_blank" rel="noopener noreferrer">更新日志</a></li>
+          </ul>
+        </nav>
+
+        <nav class="footer-col" aria-label="页脚文档导航">
+          <p class="footer-heading">文档</p>
+          <ul>
+            <li><a href="https://github.com/Ar-yolo/multipane/blob/master/dist/%E4%BD%BF%E7%94%A8%E8%AF%B4%E6%98%8E.txt" target="_blank" rel="noopener noreferrer">使用说明</a></li>
+            <li><a href="https://github.com/Ar-yolo/multipane#readme" target="_blank" rel="noopener noreferrer">README</a></li>
+            <li><a href="https://github.com/Ar-yolo/multipane#从源码构建" target="_blank" rel="noopener noreferrer">从源码构建</a></li>
+            <li><a href="https://github.com/Ar-yolo/multipane/blob/master/LICENSE" target="_blank" rel="noopener noreferrer">许可证 GPL-3.0-only</a></li>
+            <li><a href="https://slint.dev" target="_blank" rel="noopener noreferrer">Slint 界面框架</a></li>
+          </ul>
+        </nav>
+      </div>
+
+      <div class="footer-bottom">
+        <p>© 2026 Multipane（多格）· 以 GPL-3.0-only 许可发布（v1.3.4 起；更早版本为 MIT OR Apache-2.0）</p>
+        <p>界面由 Slint 绘制，按 GPL-3.0 许可使用。</p>
+      </div>
+    </div>
+  </footer>
+
+  <!-- 图片预览 -->
+  <dialog class="lightbox" id="lightbox" aria-label="界面图片预览">
+    <div class="lightbox-inner">
+      <button class="icon-btn lightbox-close" type="button" data-lb-close aria-label="关闭预览">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+      <img id="lightboxImg" src="" alt="">
+      <div class="lightbox-bar">
+        <p id="lightboxCaption"></p>
+        <div class="lightbox-nav">
+          <button class="icon-btn" type="button" data-lb-prev aria-label="上一张">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg>
+          </button>
+          <span class="lightbox-count" id="lightboxCount" aria-live="polite"></span>
+          <button class="icon-btn" type="button" data-lb-next aria-label="下一张">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg>
+          </button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="site.js" defer></script>
+</body>
+</html>

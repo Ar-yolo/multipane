@@ -3,7 +3,7 @@
 > 轻量的多屏管理与壁纸同步工具：多屏同图轮播 + 任意窗口一键分屏摆放。
 > Rust + Slint，单文件 exe，无运行时依赖，默认不联网、无遥测、无后台服务。
 
-[English](README.en.md) · [更新日志](CHANGELOG.md)
+[English](README.en.md) · [更新日志](CHANGELOG.md) · [介绍与下载页](https://ar-yolo.github.io/multipane/)
 
 ![主窗口](docs/main-window.png)
 
