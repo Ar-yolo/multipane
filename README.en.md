@@ -3,9 +3,16 @@
 > A lightweight multi-monitor utility for Windows: keep the same wallpaper on every display, and snap any window to any monitor's full screen or half in one click.
 > Rust + Slint, single exe, no runtime dependencies, offline by default, no telemetry.
 
-[中文](README.md) · [Changelog](CHANGELOG.md)
+[中文](README.md) · [Changelog](CHANGELOG.md) · [Landing page](https://ar-yolo.github.io/multipane/) · [Demo video](https://ar-yolo.github.io/multipane/#video)
 
 ![Main window](docs/main-window.png)
+
+## Demo video
+
+[![Multipane demo video: one-click snap to the right spot](docs/promo-poster.jpg)](https://ar-yolo.github.io/multipane/#video)
+
+A 33-second walkthrough (music only, no narration): wallpaper sync & slideshow across monitors, one-click window snapping to full or half screen, and the extra picker actions — next wallpaper, close window, end process.
+[Watch online](https://ar-yolo.github.io/multipane/#video) · [1080p MP4](docs/promo-1080p.mp4) · [720p MP4](docs/promo-720p.mp4)
 
 ## What it does
 
