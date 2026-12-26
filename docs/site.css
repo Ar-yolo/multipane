@@ -767,6 +767,104 @@ kbd {
   opacity: 0.75;
 }
 
+/* ---------- 分屏管理界面 · 补充操作 ---------- */
+
+.manage {
+  margin-top: clamp(34px, 5vw, 56px);
+  padding: clamp(22px, 3.2vw, 32px);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 20px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.03), rgba(255, 255, 255, 0.012));
+}
+
+.manage-head {
+  max-width: 760px;
+}
+
+.manage-kicker {
+  margin: 0 0 8px;
+  color: #8fa4ff;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+
+.manage-head h4 {
+  margin: 0;
+  color: #f1f4f8;
+  font-size: clamp(1.1rem, 1.9vw, 1.3rem);
+  font-weight: 750;
+  line-height: 1.42;
+  letter-spacing: -0.01em;
+  text-wrap: balance;
+}
+
+.manage-head > p:last-child {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 14.5px;
+  line-height: 1.7;
+}
+
+.manage-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 14px;
+  margin-top: 22px;
+}
+
+.manage-card {
+  padding: 18px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 14px;
+  background: rgba(10, 12, 16, 0.42);
+}
+
+.manage-card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 9px;
+}
+
+.manage-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border: 1px solid rgba(108, 137, 255, 0.26);
+  border-radius: 9px;
+  background: var(--accent-soft);
+  color: #a9b9ff;
+}
+
+.manage-icon svg {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.manage-card h5 {
+  margin: 0;
+  color: #eef1f5;
+  font-size: 15.5px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.manage-card p {
+  margin: 0;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.68;
+}
+
 /* ---------- 更多特性卡片 ---------- */
 
 .cards {
@@ -1436,6 +1534,10 @@ body.lb-open {
   .feature--alt .feature-copy,
   .feature--alt .feature-shots {
     order: initial;
+  }
+
+  .manage-grid {
+    grid-template-columns: 1fr;
   }
 }
 

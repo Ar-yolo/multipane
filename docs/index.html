@@ -4,14 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Multipane（多格）— 多屏壁纸同步轮播 · 窗口一键摆到对应位置</title>
-  <meta name="description" content="Windows 自带幻灯片壁纸无法多屏同步，摆窗口又得拖来拖去。Multipane（多格）逐台显示器写入同一张壁纸并定时轮播、同步锁屏；用快捷键唤起选择层，选窗口、点区域，一键摆到对应屏幕的全屏或半屏，无需拖动，还能顺手关闭窗口或结束进程。只做最常用的半屏分屏。单文件 exe，常驻约 6 MB，默认不联网。">
+  <meta name="description" content="Windows 自带幻灯片壁纸无法多屏同步，摆窗口又得拖来拖去。Multipane（多格）逐台显示器写入同一张壁纸并定时轮播、同步锁屏；用快捷键唤起分屏管理界面，选窗口、点区域，一键摆到对应屏幕的全屏或半屏，无需拖动；同一界面还能顺手换壁纸、关闭窗口或结束进程。只做最常用的半屏分屏。单文件 exe，常驻约 6 MB，默认不联网。">
   <meta name="theme-color" content="#101216">
   <link rel="canonical" href="https://ar-yolo.github.io/multipane/">
   <meta property="og:type" content="website">
   <meta property="og:locale" content="zh_CN">
   <meta property="og:url" content="https://ar-yolo.github.io/multipane/">
   <meta property="og:title" content="Multipane（多格）— 多屏壁纸同步轮播 · 窗口一键摆到对应位置">
-  <meta property="og:description" content="多屏同图壁纸定时轮播 + 选窗口、点区域，一键摆到对应屏幕的全屏或半屏，无需拖动。单文件 exe，常驻约 6 MB，默认不联网。">
+  <meta property="og:description" content="多屏同图壁纸定时轮播 + 选窗口、点区域，一键摆到对应屏幕的全屏或半屏，无需拖动；分屏管理界面里还能换壁纸、关闭窗口、结束进程。单文件 exe，常驻约 6 MB，默认不联网。">
   <meta property="og:image" content="https://ar-yolo.github.io/multipane/main-window.png">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2072%2072'%3E%3Cdefs%3E%3ClinearGradient%20id='g'%20x1='0'%20y1='0'%20x2='1'%20y2='1'%3E%3Cstop%20offset='0'%20stop-color='%236C89FF'/%3E%3Cstop%20offset='1'%20stop-color='%233F5FE1'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect%20width='72'%20height='72'%20rx='20'%20fill='url(%23g)'/%3E%3Crect%20x='17'%20y='17'%20width='16'%20height='38'%20rx='4'%20fill='%23fff'%20opacity='.95'/%3E%3Crect%20x='39'%20y='17'%20width='16'%20height='38'%20rx='4'%20fill='%23fff'%20opacity='.55'/%3E%3C/svg%3E">
@@ -76,7 +76,7 @@
         <div class="hero-copy">
           <p class="eyebrow"><span class="eyebrow-dot" aria-hidden="true"></span>Windows 10 / 11 x64 · 免安装单文件 exe</p>
           <h1 id="hero-title">多屏壁纸同步轮播，<br><span class="grad">窗口一键摆到对应位置。</span></h1>
-          <p class="lead">Windows 自带的幻灯片壁纸无法同步多屏，把窗口摆到另一块屏又得拖来拖去。Multipane 只解决这两件事：让每块屏显示同一张壁纸并定时轮播；用快捷键唤起选择层，选窗口、点区域，一键摆到对应屏幕的全屏或半屏，无需拖动。</p>
+          <p class="lead">Windows 自带的幻灯片壁纸无法同步多屏，把窗口摆到另一块屏又得拖来拖去。Multipane 只解决这两件事：让每块屏显示同一张壁纸并定时轮播；用快捷键唤起分屏管理界面，选窗口、点区域，一键摆到对应屏幕的全屏或半屏，无需拖动。</p>
           <div class="hero-actions">
             <a class="btn btn-primary btn-lg" href="https://github.com/Ar-yolo/multipane/releases/download/v1.3.6/Multipane-v1.3.6-win-x64.zip">
               下载 v1.3.6 · Windows x64<span class="btn-meta">7.3 MB · zip</span>
@@ -93,10 +93,10 @@
 
         <div class="hero-visual">
           <figure class="shot shot-main">
-            <img src="main-window.png" width="1473" height="1002" alt="Multipane 设置窗口概览页：左侧导航栏，右侧为壁纸状态、分屏热键与窗口选择层预览" fetchpriority="high" decoding="async">
+            <img src="main-window.png" width="1473" height="1002" alt="Multipane 设置窗口概览页：左侧导航栏，右侧为壁纸状态、分屏热键与分屏管理界面预览" fetchpriority="high" decoding="async">
           </figure>
           <figure class="shot shot-float">
-            <img src="picker-hover.png" width="1290" height="793" alt="窗口选择层：卡片悬停后在底部显示每块屏幕的分屏区域按钮" loading="lazy" decoding="async">
+            <img src="picker-hover.png" width="1290" height="793" alt="分屏管理界面：卡片悬停后浮出每块屏幕的分屏区域按钮，顶部提供换壁纸与关闭" loading="lazy" decoding="async">
           </figure>
         </div>
       </div>
@@ -128,7 +128,7 @@
             <p class="pain-desc">手动拖动很难精确贴边，系统快捷键要先移屏再吸附，步骤多；复杂的四分屏平时又用不上。</p>
             <div class="pain-fix">
               <p class="fix-label">Multipane 的做法</p>
-              <p class="fix-text">用快捷键唤起选择层，选窗口、点区域，<strong>一键摆到对应位置，无需拖动</strong>；只做最常用的全屏 + 半屏，还能顺手关闭窗口或结束进程。</p>
+              <p class="fix-text">用快捷键唤起分屏管理界面，选窗口、点区域，<strong>一键摆到对应位置，无需拖动</strong>；只做最常用的全屏 + 半屏，同一界面还能顺手换壁纸、关闭窗口或结束进程。</p>
             </div>
           </article>
         </div>
@@ -148,7 +148,7 @@
           <div class="feature-copy">
             <p class="feature-tag">多屏壁纸同步</p>
             <h3>每块屏，同一张壁纸，到点一起换</h3>
-            <p>补上 Windows 自带幻灯片壁纸不能多屏同步的缺口：把同一张图逐一写入每台显示器，到点自动换下一张，也能同步锁屏。</p>
+            <p>补上 Windows 自带幻灯片壁纸不能多屏同步的缺口：把同一张图逐一写入每台显示器，到点自动换下一张，也能同步锁屏。暂停轮播时，还能在分屏管理界面里点「换壁纸」手动切下一张。</p>
             <ul class="checks">
               <li>多屏同图，不会一块屏换了、另一块没换</li>
               <li>间隔 1–1440 分钟，按文件名续播或随机</li>
@@ -158,8 +158,8 @@
           </div>
           <div class="feature-shots">
             <figure class="shot">
-              <img src="main-window.png" width="1473" height="1002" alt="设置窗口概览页，展示壁纸状态、分屏热键与窗口选择层预览" loading="lazy" decoding="async">
-              <figcaption class="shot-cap"><span>设置窗口 · 概览与窗口选择层</span><em>v1.3.6 界面</em></figcaption>
+              <img src="main-window.png" width="1473" height="1002" alt="设置窗口概览页，展示壁纸状态、分屏热键与分屏管理界面预览" loading="lazy" decoding="async">
+              <figcaption class="shot-cap"><span>设置窗口 · 概览与分屏管理界面</span><em>v1.3.6 界面</em></figcaption>
             </figure>
           </div>
         </article>
@@ -168,26 +168,63 @@
           <div class="feature-copy">
             <p class="feature-tag">窗口分屏摆放</p>
             <h3>一键摆到对应位置，无需拖动</h3>
-            <p>用快捷键唤起选择层，运行中的窗口以缩略图卡片列出。选好屏幕和区域，点一下，窗口直接落位。默认热键开箱即用，也可以改成自己顺手的组合——推荐录成<strong>鼠标侧键</strong>，单手一按更高效。</p>
+            <p>用快捷键唤起分屏管理界面，运行中的窗口以真实缩略图卡片列出；悬停卡片选好屏幕和区域，点一下，窗口直接落位。热键默认开箱即用，也可以录成<strong>鼠标侧键</strong>，单手一按更高效。</p>
             <p class="callout"><strong>只做半屏分屏</strong>：大多数屏幕比例下，半屏是最实用也最常见的用法，所以只提供全屏 + 两等分——横屏为左 / 右半屏，竖屏为上 / 下半屏，不做多余的复杂布局。</p>
             <ul class="checks">
-              <li>悬停卡片浮出每块屏的区域按钮：全屏 + 两半</li>
+              <li>悬停卡片浮出每块屏的区域按钮：全屏 + 两半（横屏左 / 右，竖屏上 / 下）</li>
               <li>点卡片本体 = 主屏全屏；混合 DPI 多屏也精确贴边</li>
-              <li><strong>窗口和进程一起管</strong>：卡片 × 关闭窗口，电源按钮或右键结束进程（二次确认 + 系统进程保护）</li>
               <li>超过 6 个窗口自动分页；热键可录成键盘组合、鼠标中键或侧键</li>
             </ul>
           </div>
           <div class="feature-shots">
             <figure class="shot">
-              <img src="picker-hover.png" width="1290" height="793" alt="窗口选择层：鼠标悬停在某个窗口卡片上，底部浮出每块屏幕的三个区域按钮" loading="lazy" decoding="async">
-              <figcaption class="shot-cap"><span>悬停卡片：每块屏幕一行三个区域按钮</span><em>窗口选择层</em></figcaption>
+              <img src="picker-hover.png" width="1290" height="793" alt="分屏管理界面：鼠标悬停在某个窗口卡片上，卡片底部浮出每块屏幕的三个区域按钮，右上角有电源与关闭按钮，界面顶部有换壁纸按钮" loading="lazy" decoding="async">
+              <figcaption class="shot-cap"><span>分屏管理界面 · 悬停卡片浮出区域按钮</span><em>右上角「换壁纸」</em></figcaption>
             </figure>
             <figure class="shot">
-              <img src="picker-page2.png" width="1290" height="465" alt="窗口选择层第二页：窗口超过 6 个时自动分页" loading="lazy" decoding="async">
-              <figcaption class="shot-cap"><span>窗口超过 6 个时自动分页</span><em>不丢窗口、不重置进度</em></figcaption>
+              <img src="picker-page2.png" width="1290" height="465" alt="分屏管理界面第二页：窗口超过 6 个时自动分页，仅显示剩余窗口卡片" loading="lazy" decoding="async">
+              <figcaption class="shot-cap"><span>超过 6 个窗口自动分页</span><em>不丢窗口、不重置进度</em></figcaption>
             </figure>
           </div>
         </article>
+
+        <!-- 补充操作：放在摆窗口主流程之后，作为同一界面的次要功能要点 -->
+        <aside class="manage" aria-labelledby="manage-title">
+          <div class="manage-head">
+            <p class="manage-kicker">分屏管理界面 · 顺手操作</p>
+            <h4 id="manage-title">摆好窗口之后，还能顺手换壁纸、关窗口、结束进程</h4>
+            <p>三个补充操作都在同一个界面里完成，不用退出，也不用切回设置窗口。</p>
+          </div>
+          <div class="manage-grid">
+            <article class="manage-card">
+              <div class="manage-card-head">
+                <span class="manage-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="15" rx="2.4"/><circle cx="8.4" cy="9" r="1.4"/><path d="m3.6 16.2 4.6-4.4 3.4 3.2 3-2.8 5.8 5.2"/></svg>
+                </span>
+                <h5>换下一张壁纸</h5>
+              </div>
+              <p>点右上角「换壁纸」立即切到下一张，不用回设置窗口；轮播暂停时也能手动换，界面保持打开。</p>
+            </article>
+            <article class="manage-card">
+              <div class="manage-card-head">
+                <span class="manage-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.4"/><path d="M3 8.4h18"/><path d="m14.6 11.8 4 4m0-4-4 4"/></svg>
+                </span>
+                <h5>关闭窗口</h5>
+              </div>
+              <p>点卡片右上角 × 发出关闭请求，等同点窗口右上角的 ×；有未保存内容会由程序自己确认，关掉后卡片移除、自动补位。</p>
+            </article>
+            <article class="manage-card">
+              <div class="manage-card-head">
+                <span class="manage-icon" aria-hidden="true">
+                  <svg viewBox="0 0 24 24"><path d="M12 3v8.5"/><path d="M6.4 6.6a7.8 7.8 0 1 0 11.2 0"/></svg>
+                </span>
+                <h5>结束进程</h5>
+              </div>
+              <p>悬停卡片点电源按钮，或直接右键卡片：二次确认（默认停在「取消」）后强制结束该窗口所属的进程，不走保存流程；系统关键进程直接拒绝。</p>
+            </article>
+          </div>
+        </aside>
       </div>
     </section>
 
@@ -353,9 +390,9 @@
         </header>
 
         <div class="gallery-grid">
-          <button class="gallery-card" type="button" data-gallery data-full="main-window.png" data-caption="设置窗口 · 概览与窗口选择层">
+          <button class="gallery-card" type="button" data-gallery data-full="main-window.png" data-caption="设置窗口 · 概览与分屏管理界面">
             <span class="gallery-thumb">
-              <img src="main-window.png" width="1473" height="1002" alt="设置窗口概览页：左侧导航栏，右侧为壁纸状态、分屏热键与窗口选择层预览" loading="lazy" decoding="async">
+              <img src="main-window.png" width="1473" height="1002" alt="设置窗口概览页：左侧导航栏，右侧为壁纸状态、分屏热键与分屏管理界面预览" loading="lazy" decoding="async">
             </span>
             <span class="gallery-cap"><span>设置窗口 · 概览</span><em>点击放大</em></span>
           </button>
@@ -367,18 +404,18 @@
             <span class="gallery-cap"><span>关于页 · 版本与更新</span><em>点击放大</em></span>
           </button>
 
-          <button class="gallery-card" type="button" data-gallery data-full="picker-hover.png" data-caption="窗口选择层 · 悬停卡片显示分屏区域按钮">
+          <button class="gallery-card" type="button" data-gallery data-full="picker-hover.png" data-caption="分屏管理界面 · 悬停卡片显示区域按钮，并给出关闭与电源按钮；右上角可直接换壁纸">
             <span class="gallery-thumb">
-              <img src="picker-hover.png" width="1290" height="793" alt="窗口选择层：卡片悬停后浮出每块屏幕的全屏与半屏按钮" loading="lazy" decoding="async">
+              <img src="picker-hover.png" width="1290" height="793" alt="分屏管理界面：卡片悬停后浮出每块屏幕的全屏与半屏按钮，卡片右上角有电源与关闭按钮，界面右上角有换壁纸按钮" loading="lazy" decoding="async">
             </span>
-            <span class="gallery-cap"><span>窗口选择层 · 悬停显示区域</span><em>点击放大</em></span>
+            <span class="gallery-cap"><span>分屏管理界面 · 悬停显示区域</span><em>点击放大</em></span>
           </button>
 
-          <button class="gallery-card" type="button" data-gallery data-full="picker-page2.png" data-caption="窗口选择层 · 超过 6 个窗口自动分页">
+          <button class="gallery-card" type="button" data-gallery data-full="picker-page2.png" data-caption="分屏管理界面 · 超过 6 个窗口自动分页">
             <span class="gallery-thumb">
-              <img src="picker-page2.png" width="1290" height="465" alt="窗口选择层第二页，展示更多窗口卡片" loading="lazy" decoding="async">
+              <img src="picker-page2.png" width="1290" height="465" alt="分屏管理界面第二页：展示剩余的窗口卡片，仍可换壁纸或关闭窗口" loading="lazy" decoding="async">
             </span>
-            <span class="gallery-cap"><span>窗口选择层 · 自动分页</span><em>点击放大</em></span>
+            <span class="gallery-cap"><span>分屏管理界面 · 自动分页</span><em>点击放大</em></span>
           </button>
         </div>
       </div>
@@ -395,7 +432,7 @@
         <div class="faq-list">
           <details>
             <summary>它会擅自换掉我现在的壁纸吗？</summary>
-            <p>不会。首次启动默认暂停轮播，也不改动当前桌面壁纸；在设置里选好壁纸文件夹后，点「恢复轮播」才会开始轮换。取消勾选「启用壁纸」则彻底停用壁纸相关功能，轮播、缩略图点击与托盘「下一张」都会停用。</p>
+            <p>不会。首次启动默认暂停轮播，也不改动当前桌面壁纸；在设置里选好壁纸文件夹后，点「恢复轮播」才会开始轮换。取消勾选「启用壁纸」则彻底停用壁纸相关功能，轮播、缩略图点击、托盘「下一张」与分屏管理界面的「换壁纸」都会停用或提示先在设置里启用。</p>
           </details>
           <details>
             <summary>为什么只做全屏和半屏，没有四分屏、三分屏？</summary>
@@ -414,8 +451,12 @@
             <p>日常使用不需要，安装、开机自启、换壁纸和锁屏同步都能以普通权限完成。只有目标窗口本身以管理员身份运行时，摆放、关闭或结束进程才会弹一次 UAC，由临时的高权限副本代劳，主程序始终保持普通权限。</p>
           </details>
           <details>
-            <summary>哪些窗口不会出现在选择层里？</summary>
+            <summary>哪些窗口不会出现在分屏管理界面里？</summary>
             <p>只识别带标准标题栏的顶层窗口：无边框窗口和独占全屏游戏不会出现（游戏可先按 Alt+Enter 窗口化）；部分 UWP 应用摆放后可能被系统改回原位置。系统关键进程（explorer.exe、dwm.exe 等）的结束进程请求会被直接拒绝。</p>
+          </details>
+          <details>
+            <summary>卡片上的 × 和电源按钮有什么区别？</summary>
+            <p>× 只是发出关闭请求，等同于点窗口右上角的 ×：程序可以自己弹窗确认保存，浏览器会关掉整个窗口；程序忽略请求时只在底栏提示。电源按钮（或直接右键卡片）是强制结束进程：先在卡片内二次确认、默认焦点在「取消」，确认后不走保存流程，未保存内容会直接丢失；只结束该窗口所属的那一个进程，不连带子进程，系统关键进程（explorer.exe、dwm.exe 等）会被直接拒绝。</p>
           </details>
           <details>
             <summary>支持哪些图片格式？</summary>
